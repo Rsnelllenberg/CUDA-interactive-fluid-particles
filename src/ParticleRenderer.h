@@ -4,27 +4,51 @@
 #include <cuda_runtime.h>
 #include <cuda_gl_interop.h>
 #include <glm/glm.hpp>
+#include <vector>
+#include "simulation_params.h"
+
+// forward
+struct GLFWwindow;
 
 class ParticleRenderer {
 public:
     explicit ParticleRenderer(int numParticles);
     ~ParticleRenderer();
 
-    // Initialize GL objects and register PBO with CUDA.
-    // Returns true on success.
     bool init();
-
-    // Map the PBO into CUDA, ask CUDA to fill it, unmap and draw textured quad.
-    void render();
-
-    // Cleanup GL and CUDA resources.
     void cleanup();
 
-    // Set projection * view matrix (call every frame if the camera moves)
-    void setPV(const glm::mat4& pv);
+	// Fluid / simulation parameter setters (exposed to UI)
+	void setSimulationBox(const glm::vec3& boxMin, const glm::vec3& boxMax);
+	void setParticleRadius(float supportRadius);
+	void setGravity(float g);
+	void setRefMass(float refMass);
+	void setViscosity(float v);
+	void setBulkModulus(float k);
+
+	// Set projection * view matrix (call every frame if the camera moves)
+	void setPV(const glm::mat4& pv);
+
+	// Provide particle positions from host (copy to device). Each element is float x,y,z.
+    // This allocates (or reallocates) an internal device buffer.
+	void uploadParticles(const std::vector<glm::vec3>& hostPositions);
+    
+	// Main render call: advances simulation by dt and renders to screen
+    void render(float dt);
 
 private:
-    int numParticles_;
+	// rendering and simulation steps
+	void particleVolumeRenderer(float3 bboxMin, float3 bboxMax);
+	void updateParticles(float dt);
+	void renderCurrentFrameToScreen();
+
+	// update or allocate grid/sort buffers as needed
+	bool ensureGridBuffers(unsigned int numParticles, unsigned int numCells);
+    void updateParticleHash();
+    void UpdateGrid(glm::vec3& boxSize);
+
+private:
+    int numParticles_{0};
 
     // fullscreen quad VAO/VBO
     GLuint vao_{0};
@@ -45,4 +69,29 @@ private:
 
     // cached PV matrix (proj * view) from the app
     glm::mat4 pvMatrix_{1.0f};
+
+    // Simulation box and support radius (used by sampling / integrator)
+    glm::vec3 gridBoxMin_{-1.0f, -1.0f, -1.0f};
+    glm::vec3 gridBoxMax_{ 1.0f,  1.0f,  1.0f};
+    float particleRadius_{0.1f};
+
+    // particle buffer on device 
+    float* particle_pos_buffer{nullptr};    // device allocation if uploaded from host (owns) (x,y,z floats)
+    float* particle_velocity_buffer{nullptr};   // device velocities owned by renderer (x,y,z floats)
+    int particleCount_{0};
+
+    // New: SimParams and grid / sorting buffers
+    SimParams m_params{};
+    unsigned int* m_dGridParticleHash_{nullptr};  // grid hash value for each particle
+    unsigned int* m_dGridParticleIndex_{nullptr}; // particle index for each particle
+    unsigned int* m_dCellStart_{nullptr};         // index of start of each cell in sorted list
+    unsigned int* m_dCellEnd_{nullptr};           // index of end of cell
+    float* m_dSortedPos_{nullptr};                // sorted positions (x,y,z floats interleaved)
+    float* m_dSortedVel_{nullptr};                // sorted velocities (x,y,z floats interleaved)
+    unsigned int m_numGridCells_{0};
+    unsigned int m_gridAllocParticles_{0};
+    unsigned int m_gridAllocCells_{0};
+
+
+    bool hashIsUpdated_{ false };
 };

@@ -1,21 +1,16 @@
-#include "ParticleRenderer.h"
-
-#include <cstdio>
-#include <cstdlib>
-#include <cuda_runtime.h>
-#include <string.h>
-
 #include <GL/glew.h>
 #include <iostream>
 #include <string>
 #include <fstream>
 #include <sstream>
 #include <glm/gtc/type_ptr.hpp>
+#include <algorithm>
+#include <cmath>
 
-// CUDA kernel host function implemented in particle_kernel.cu
-// devPtr: device pointer to PBO memory (uchar4 per pixel)
-// invPV: pointer to 16 floats (column-major) equal to inverse(pvMatrix)
-extern "C" void launchVolumeFromPBO(void* devPtr, int width, int height, const float* invPV);
+#include "ParticleRenderer.h"
+#include "particle_simulator.h"
+#include "fluid_renderer_kernel.h"
+
 
 namespace {
     static GLuint compileShader(GLenum type, const char* src) {
@@ -78,161 +73,169 @@ namespace {
         ss << ifs.rdbuf();
         return ss.str();
     }
+
+    static void checkCuda(const char* where, cudaError_t err) {
+        if (err != cudaSuccess) {
+            std::cerr << "CUDA error at " << where << ": " << cudaGetErrorString(err) << "\n";
+        }
+    }
 }
 
 ParticleRenderer::ParticleRenderer(int numParticles)
-    : numParticles_(numParticles) {
+    : numParticles_(numParticles)
+{
+    // initialize m_params with sensible defaults so CUDA kernels / integrator have valid data
+    m_params.particleRadius = particleRadius_; // keep in sync with default support radius
+
+    // compute grid size from simulation box and support radius
+    glm::vec3 boxSize = gridBoxMax_ - gridBoxMin_;
+    m_params.gridSize.x = static_cast<unsigned int>(std::ceil(boxSize.x / (2.0f * particleRadius_)));
+    m_params.gridSize.y = static_cast<unsigned int>(std::ceil(boxSize.y / (2.0f * particleRadius_)));
+    m_params.gridSize.z = static_cast<unsigned int>(std::ceil(boxSize.z / (2.0f * particleRadius_)));
+
+    m_params.cellSize = 2.0f * particleRadius_;
+
+    m_params.worldOrigin.x = gridBoxMin_.x; 
+    m_params.worldOrigin.y = gridBoxMin_.y; 
+    m_params.worldOrigin.z = gridBoxMin_.z;
+
+    m_params.worldSize.x = boxSize.x;
+    m_params.worldSize.y = boxSize.y;
+    m_params.worldSize.z = boxSize.z;
+
+    m_params.numParticles = numParticles;
+    m_params.maxParticlesPerCell = 64u;
+
+    // material / fluid parameters
+    m_params.refMass = 1e4f;      // map rest density UI to refMass (user can adjust via setRestDensity)
+    m_params.bulk_modulus = 1e3f; // reasonable default bulk modulus
+    m_params.viscosity = 0.1f; // viscosity coefficient
+
+    // gravity is a single float (Y-axis magnitude)
+    m_params.gravity = 9.81f;
+
+    // push initial params to device constant memory
+    setSimParams(&m_params);
 }
 
 ParticleRenderer::~ParticleRenderer() {
     cleanup();
 }
 
+static void freeIfNotNull(void** p) {
+    if (p && *p) {
+        cudaFree(*p);
+        *p = nullptr;
+    }
+}
+
+// --------------- Initialization and cleanup ---------------
+
 bool ParticleRenderer::init() {
-    // --- create fullscreen quad (pos.xy, uv.xy) ---
-    const float verts[] = {
-        // x, y,   u, v
-        -1.0f, -1.0f, 0.0f, 0.0f,
-         1.0f, -1.0f, 1.0f, 0.0f,
-         1.0f,  1.0f, 1.0f, 1.0f,
-        -1.0f,  1.0f, 0.0f, 1.0f
-    };
+	// --- create fullscreen quad (pos.xy, uv.xy) ---
+	const float verts[] = {
+		// x, y,   u, v
+		-1.0f, -1.0f, 0.0f, 0.0f,
+		 1.0f, -1.0f, 1.0f, 0.0f,
+		 1.0f,  1.0f, 1.0f, 1.0f,
+		-1.0f,  1.0f, 0.0f, 1.0f
+	};
 
-    glGenVertexArrays(1, &vao_);
-    glBindVertexArray(vao_);
+	glGenVertexArrays(1, &vao_);
+	glBindVertexArray(vao_);
 
-    glGenBuffers(1, &vbo_);
-    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+	glGenBuffers(1, &vbo_);
+	glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+	glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
 
-    // inPos (location 0) - vec2
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
+	// inPos (location 0) - vec2
+	glEnableVertexAttribArray(0);
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
 
-    // inUV (location 1) - vec2
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)(2 * sizeof(float)));
+	// inUV (location 1) - vec2
+	glEnableVertexAttribArray(1);
+	glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)(2 * sizeof(float)));
 
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindVertexArray(0);
+	glBindBuffer(GL_ARRAY_BUFFER, 0);
+	glBindVertexArray(0);
 
-    // --- create GL texture that will sample from the PBO ---
-    glGenTextures(1, &tex_);
-    glBindTexture(GL_TEXTURE_2D, tex_);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    // allocate empty RGBA8 texture
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, texW_, texH_, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glBindTexture(GL_TEXTURE_2D, 0);
+	// --- create GL texture that will sample from the PBO ---
+	glGenTextures(1, &tex_);
+	glBindTexture(GL_TEXTURE_2D, tex_);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	// allocate empty RGBA8 texture
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, texW_, texH_, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+	glBindTexture(GL_TEXTURE_2D, 0);
 
-    // --- create PBO used as pixel source for the texture and registered with CUDA ---
-    const size_t pboBytes = static_cast<size_t>(texW_) * static_cast<size_t>(texH_) * 4u; // uchar4
-    glGenBuffers(1, &pbo_);
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_);
-    glBufferData(GL_PIXEL_UNPACK_BUFFER, pboBytes, nullptr, GL_STREAM_DRAW); // dynamic streaming
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+	// --- create PBO used as pixel source for the texture and registered with CUDA ---
+	const size_t pboBytes = static_cast<size_t>(texW_) * static_cast<size_t>(texH_) * 4u; // uchar4
+	glGenBuffers(1, &pbo_);
+	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_);
+	glBufferData(GL_PIXEL_UNPACK_BUFFER, pboBytes, nullptr, GL_STREAM_DRAW); // dynamic streaming
+	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 
-    // Register PBO with CUDA for mapped writing
-    cudaError_t cerr = cudaGraphicsGLRegisterBuffer(&cudaPboResource_, pbo_, cudaGraphicsRegisterFlagsWriteDiscard);
-    if (cerr != cudaSuccess) {
-        std::cerr << "cudaGraphicsGLRegisterBuffer failed: " << cudaGetErrorString(cerr) << "\n";
-        return false;
-    }
+	// Register PBO with CUDA for mapped writing
+	cudaError_t cerr = cudaGraphicsGLRegisterBuffer(&cudaPboResource_, pbo_, cudaGraphicsRegisterFlagsWriteDiscard);
+	if (cerr != cudaSuccess) {
+		std::cerr << "cudaGraphicsGLRegisterBuffer failed: " << cudaGetErrorString(cerr) << "\n";
+		return false;
+	}
 
-    // Load textured-quad shaders
-    const std::string vertPath = "../shaders/particle.vert";
-    const std::string fragPath = "../shaders/particle.frag";
+	// Load textured-quad shaders
+	const std::string vertPath = "../shaders/particle.vert";
+	const std::string fragPath = "../shaders/particle.frag";
 
-    std::string vsSrc = readFile(vertPath);
-    std::string fsSrc = readFile(fragPath);
+	std::string vsSrc = readFile(vertPath);
+	std::string fsSrc = readFile(fragPath);
 
-    if (vsSrc.empty()) {
-        std::cerr << "Failed to load vertex shader: " << vertPath << "\n";
-        return false;
-    }
-    if (fsSrc.empty()) {
-        std::cerr << "Failed to load fragment shader: " << fragPath << "\n";
-        return false;
-    }
+	if (vsSrc.empty()) {
+		std::cerr << "Failed to load vertex shader: " << vertPath << "\n";
+		return false;
+	}
+	if (fsSrc.empty()) {
+		std::cerr << "Failed to load fragment shader: " << fragPath << "\n";
+		return false;
+	}
 
-    shaderProgram_ = createProgram(vsSrc.c_str(), fsSrc.c_str());
-    if (!shaderProgram_) {
-        std::cerr << "Failed to create shader program\n";
-        return false;
-    }
+	shaderProgram_ = createProgram(vsSrc.c_str(), fsSrc.c_str());
+	if (!shaderProgram_) {
+		std::cerr << "Failed to create shader program\n";
+		return false;
+	}
 
-    uTexLoc_ = glGetUniformLocation(shaderProgram_, "uTex");
+	uTexLoc_ = glGetUniformLocation(shaderProgram_, "uTex");
 
-    // No depth test for fullscreen textured quad
-    glDisable(GL_DEPTH_TEST);
+	// No depth test for fullscreen textured quad
+	glDisable(GL_DEPTH_TEST);
 
-    return true;
-}
-
-void ParticleRenderer::setPV(const glm::mat4& pv) {
-    pvMatrix_ = pv;
-}
-
-void ParticleRenderer::render() {
-    if (!shaderProgram_ || !tex_ || !pbo_ || !cudaPboResource_) return;
-
-    // Map PBO into CUDA address space (get linear device pointer)
-    void* devPtr = nullptr;
-    size_t mappedSize = 0;
-    cudaError_t cerr = cudaGraphicsMapResources(1, &cudaPboResource_, 0);
-    if (cerr != cudaSuccess) {
-        std::cerr << "cudaGraphicsMapResources failed: " << cudaGetErrorString(cerr) << "\n";
-        return;
-    }
-
-    cerr = cudaGraphicsResourceGetMappedPointer(&devPtr, &mappedSize, cudaPboResource_);
-    if (cerr != cudaSuccess) {
-        std::cerr << "cudaGraphicsResourceGetMappedPointer failed: " << cudaGetErrorString(cerr) << "\n";
-        cudaGraphicsUnmapResources(1, &cudaPboResource_, 0);
-        return;
-    }
-
-    // compute inverse PV and pass to CUDA
-    glm::mat4 invPV = glm::inverse(pvMatrix_);
-    // glm::value_ptr returns column-major (matches GLM default)
-    const float* invPVptr = glm::value_ptr(invPV);
-
-    // Ask CUDA to fill the mapped linear buffer (uchar4 per pixel) with volume rendering
-    launchVolumeFromPBO(devPtr, texW_, texH_, invPVptr);
-
-    // Unmap PBO so GL can use it
-    cerr = cudaGraphicsUnmapResources(1, &cudaPboResource_, 0);
-    if (cerr != cudaSuccess) {
-        std::cerr << "cudaGraphicsUnmapResources failed: " << cudaGetErrorString(cerr) << "\n";
-    }
-
-    // Update GL texture from PBO (PBO is bound as GL_PIXEL_UNPACK_BUFFER)
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_);
-    glBindTexture(GL_TEXTURE_2D, tex_);
-    // source is the currently bound PBO -> pass nullptr to read from it
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, texW_, texH_, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-
-    // Draw fullscreen quad sampling the texture
-    glUseProgram(shaderProgram_);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, tex_);
-    if (uTexLoc_ != -1) {
-        glUniform1i(uTexLoc_, 0);
-    }
-
-    glBindVertexArray(vao_);
-    glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
-    glBindVertexArray(0);
-
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glUseProgram(0);
+	return true;
 }
 
 void ParticleRenderer::cleanup() {
+    if (particle_pos_buffer) {
+        cudaFree(particle_pos_buffer);
+        particle_pos_buffer = nullptr;
+    }
+    if (particle_velocity_buffer) {
+        cudaFree(particle_velocity_buffer);
+        particle_velocity_buffer = nullptr;
+    }
+
+    particleCount_ = 0;
+
+    // free grid/sort buffers
+    if (m_dGridParticleHash_) { cudaFree(m_dGridParticleHash_); m_dGridParticleHash_ = nullptr; }
+    if (m_dGridParticleIndex_) { cudaFree(m_dGridParticleIndex_); m_dGridParticleIndex_ = nullptr; }
+    if (m_dCellStart_) { cudaFree(m_dCellStart_); m_dCellStart_ = nullptr; }
+    if (m_dCellEnd_) { cudaFree(m_dCellEnd_); m_dCellEnd_ = nullptr; }
+    if (m_dSortedPos_) { cudaFree(m_dSortedPos_); m_dSortedPos_ = nullptr; }
+    if (m_dSortedVel_) { cudaFree(m_dSortedVel_); m_dSortedVel_ = nullptr; }
+    m_gridAllocParticles_ = 0;
+    m_gridAllocCells_ = 0;
+
     if (cudaPboResource_) {
         cudaGraphicsUnregisterResource(cudaPboResource_);
         cudaPboResource_ = nullptr;
@@ -257,4 +260,340 @@ void ParticleRenderer::cleanup() {
         glDeleteProgram(shaderProgram_);
         shaderProgram_ = 0;
     }
+}
+
+
+// --------------- Parameter setters ---------------
+
+void ParticleRenderer::setSimulationBox(const glm::vec3& boxMin, const glm::vec3& boxMax) {
+    gridBoxMin_ = boxMin;
+    gridBoxMax_ = boxMax;
+
+    // update SimParams world origin and size so CUDA integrator / neighbour search can use it
+    m_params.worldOrigin.x = gridBoxMin_.x;
+    m_params.worldOrigin.y = gridBoxMin_.y;
+    m_params.worldOrigin.z = gridBoxMin_.z;
+
+    glm::vec3 boxSize = gridBoxMax_ - gridBoxMin_;
+    m_params.worldSize.x = boxSize.x;
+    m_params.worldSize.y = boxSize.y;
+    m_params.worldSize.z = boxSize.z;
+
+    UpdateGrid(boxSize);
+
+
+    // push changed params to device
+    setSimParams(&m_params);
+}
+
+void ParticleRenderer::setParticleRadius(float particleRadius) {
+    if (particleRadius <= 0.0f) return;
+	particleRadius_ = particleRadius;
+	m_params.particleRadius = particleRadius;
+
+	// particle radius has a direct effect on grid cell size
+	glm::vec3 boxSize = gridBoxMax_ - gridBoxMin_;
+    UpdateGrid(boxSize);
+
+	setSimParams(&m_params);
+}
+
+void ParticleRenderer::setGravity(float g) {
+	m_params.gravity = g;
+	setSimParams(&m_params);
+}
+
+void ParticleRenderer::setRefMass(float refMass)
+{
+    m_params.refMass = refMass;
+    setSimParams(&m_params);
+}
+
+void ParticleRenderer::setViscosity(float v)
+{
+    m_params.viscosity = v;
+    setSimParams(&m_params);
+}
+
+void ParticleRenderer::setBulkModulus(float k)
+{
+    m_params.bulk_modulus = k;
+    setSimParams(&m_params);
+}
+
+void ParticleRenderer::setPV(const glm::mat4& pv) {
+	pvMatrix_ = pv;
+}
+
+// --------------- Particle data upload ---------------
+
+
+// Clears out the current particles and uploads a new set of particles
+void ParticleRenderer::uploadParticles(const std::vector<glm::vec3>& hostPositions) {
+    // free previous owned buffers if any
+    if (particle_pos_buffer) {
+        cudaFree(particle_pos_buffer);
+        particle_pos_buffer = nullptr;
+    }
+    if (particle_velocity_buffer) {
+        cudaFree(particle_velocity_buffer);
+        particle_velocity_buffer = nullptr;
+    }
+
+    particleCount_ = static_cast<int>(hostPositions.size());
+    if (particleCount_ == 0) {
+        particle_pos_buffer = nullptr;
+        particle_velocity_buffer = nullptr;
+        return;
+    }
+
+    size_t bytes = static_cast<size_t>(particleCount_) * 3u * sizeof(float);
+
+    cudaError_t err = cudaMalloc(&particle_pos_buffer, bytes);
+    if (err != cudaSuccess) {
+        std::cerr << "cudaMalloc(particle_pos_buffer) failed: " << cudaGetErrorString(err) << "\n";
+        particle_pos_buffer = nullptr;
+        particleCount_ = 0;
+        return;
+    }
+
+    // allocate velocities buffer and initialize to zero
+    err = cudaMalloc(&particle_velocity_buffer, bytes);
+    if (err != cudaSuccess) {
+        std::cerr << "cudaMalloc(particle_velocity_buffer) failed: " << cudaGetErrorString(err) << "\n";
+        cudaFree(particle_pos_buffer);
+        particle_pos_buffer = nullptr;
+        particle_velocity_buffer = nullptr;
+        particleCount_ = 0;
+        return;
+    }
+    err = cudaMemset(particle_velocity_buffer, 0, bytes);
+    if (err != cudaSuccess) {
+        std::cerr << "cudaMemset(particle_velocity_buffer) failed: " << cudaGetErrorString(err) << "\n";
+    }
+
+    // interleave into float array (x,y,z)
+    std::vector<float> tmp;
+    tmp.reserve(particleCount_ * 3);
+    for (const auto& p : hostPositions) {
+        tmp.push_back(p.x);
+        tmp.push_back(p.y);
+        tmp.push_back(p.z);
+    }
+
+    err = cudaMemcpy(particle_pos_buffer, tmp.data(), bytes, cudaMemcpyHostToDevice);
+    if (err != cudaSuccess) {
+        std::cerr << "cudaMemcpy to particle_pos_buffer failed: " << cudaGetErrorString(err) << "\n";
+        cudaFree(particle_pos_buffer);
+        cudaFree(particle_velocity_buffer);
+        particle_pos_buffer = nullptr;
+        particle_velocity_buffer = nullptr;
+        particleCount_ = 0;
+        return;
+    }
+}
+
+
+// --------------- Main render call ---------------
+
+
+void ParticleRenderer::render(float dt) {
+    if (!shaderProgram_ || !tex_ || !pbo_ || !cudaPboResource_) return;
+
+    // convert glm::vec3 box to CUDA float3
+    float3 bboxMin = make_float3(gridBoxMin_.x, gridBoxMin_.y, gridBoxMin_.z);
+    float3 bboxMax = make_float3(gridBoxMax_.x, gridBoxMax_.y, gridBoxMax_.z);
+
+    updateParticles(dt);
+
+    particleVolumeRenderer(bboxMin, bboxMax);
+
+    renderCurrentFrameToScreen();
+}
+
+void ParticleRenderer::particleVolumeRenderer(float3 bboxMin, float3 bboxMax)
+{
+	// Determine which particle pointer to pass into CUDA: only pass if we actually have particles
+	const float* particlesPtr = nullptr;
+	int numParts = 0;
+	if (particle_pos_buffer && particleCount_ > 0) {
+		particlesPtr = particle_pos_buffer;
+		numParts = particleCount_;
+	}
+
+	// Map PBO into CUDA address space (get linear device pointer)
+	void* devPtr = nullptr;
+	size_t mappedSize = 0;
+	cudaError_t cerr = cudaGraphicsMapResources(1, &cudaPboResource_, 0);
+	if (cerr != cudaSuccess) {
+		std::cerr << "cudaGraphicsMapResources failed: " << cudaGetErrorString(cerr) << "\n";
+		return;
+	}
+
+	cerr = cudaGraphicsResourceGetMappedPointer(&devPtr, &mappedSize, cudaPboResource_);
+	if (cerr != cudaSuccess) {
+		std::cerr << "cudaGraphicsResourceGetMappedPointer failed: " << cudaGetErrorString(cerr) << "\n";
+		cudaGraphicsUnmapResources(1, &cudaPboResource_, 0);
+		return;
+	}
+
+	// compute inverse PV and pass to CUDA (column-major)
+	glm::mat4 invPV = glm::inverse(pvMatrix_);
+	const float* invPVptr = glm::value_ptr(invPV);
+
+	// Ask CUDA to fill the mapped linear buffer (uchar4 per pixel) with volume rendering
+	// Pass particle pointer and metadata (or nullptr to use procedural fallback)
+	launchVolumeFromPBO(devPtr, texW_, texH_, invPVptr,
+		particlesPtr, numParts, particleRadius_,
+		bboxMin, bboxMax);
+
+	// Unmap PBO so GL can use it
+	cerr = cudaGraphicsUnmapResources(1, &cudaPboResource_, 0);
+	if (cerr != cudaSuccess) {
+		std::cerr << "cudaGraphicsUnmapResources failed: " << cudaGetErrorString(cerr) << "\n";
+	}
+
+}
+
+
+void ParticleRenderer::updateParticles(float dt)
+{
+	// --- advance particle simulation (if we have positions and velocities) ---
+	// only run integrator if we have both position and velocity buffers
+	if (dt && particle_velocity_buffer && particleCount_ > 0) {
+
+		// ensure grid-related device buffers allocated
+		if (!ensureGridBuffers(static_cast<unsigned int>(particleCount_), m_numGridCells_)) {
+			std::cerr << "Failed to allocate grid buffers\n";
+		}
+		else {
+			// integrate particle positions/velocities
+			integrateSystem(particle_pos_buffer, particle_velocity_buffer, dt, static_cast<unsigned int>(particleCount_));
+			hashIsUpdated_ = false;
+
+			updateParticleHash();
+
+
+			//// process collisions / neighbor interactions
+			//// NOTE: collide now expects deltaTime as last parameter
+			collide(particle_velocity_buffer,
+				m_dSortedPos_,
+				m_dSortedVel_,
+				m_dGridParticleIndex_,
+				m_dCellStart_,
+				m_dCellEnd_,
+				static_cast<unsigned int>(particleCount_),
+				m_numGridCells_,
+				dt);
+		}
+	}
+}
+
+
+void ParticleRenderer::renderCurrentFrameToScreen()
+{
+	// Update GL texture from PBO (PBO is bound as GL_PIXEL_UNPACK_BUFFER)
+	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_);
+	glBindTexture(GL_TEXTURE_2D, tex_);
+	// source is the currently bound PBO -> pass nullptr to read from it
+	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, texW_, texH_, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+
+	// Draw fullscreen quad sampling the texture
+	glUseProgram(shaderProgram_);
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, tex_);
+	if (uTexLoc_ != -1) {
+		glUniform1i(uTexLoc_, 0);
+	}
+
+	glBindVertexArray(vao_);
+	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+	glBindVertexArray(0);
+
+	glBindTexture(GL_TEXTURE_2D, 0);
+	glUseProgram(0);
+}
+
+// --------------- Update grid dimensions based on current simulation box and particle radius --------------------
+
+void ParticleRenderer::UpdateGrid(glm::vec3& boxSize)
+{
+	// keep SimParams particleRadius in sync
+	m_params.cellSize = 2.0f * m_params.particleRadius;
+
+	m_params.gridSize.x = static_cast<unsigned int>(std::max(1u, static_cast<unsigned int>(std::ceil(boxSize.x / m_params.cellSize))));
+	m_params.gridSize.y = static_cast<unsigned int>(std::max(1u, static_cast<unsigned int>(std::ceil(boxSize.y / m_params.cellSize))));
+	m_params.gridSize.z = static_cast<unsigned int>(std::max(1u, static_cast<unsigned int>(std::ceil(boxSize.z / m_params.cellSize))));
+
+	// update number of grid cells cache
+	m_numGridCells_ = m_params.gridSize.x * m_params.gridSize.y * m_params.gridSize.z;
+}
+
+void ParticleRenderer::updateParticleHash()
+{
+	if (hashIsUpdated_ || !particle_pos_buffer || particleCount_ == 0) {
+		return;
+	}
+
+	// calculate grid hash
+	calcHash(m_dGridParticleHash_, m_dGridParticleIndex_, particle_pos_buffer, particleCount_);
+
+	// sort particles by hash
+	sortParticles(m_dGridParticleHash_, m_dGridParticleIndex_, static_cast<unsigned int>(particleCount_));
+
+	// reorder into sorted arrays and find cell start/end
+	reorderDataAndFindCellStart(m_dCellStart_,
+		m_dCellEnd_,
+		m_dSortedPos_,
+		m_dSortedVel_,
+		m_dGridParticleHash_,
+		m_dGridParticleIndex_,
+		particle_pos_buffer,
+		particle_velocity_buffer,
+		static_cast<unsigned int>(particleCount_),
+		m_numGridCells_);
+
+	hashIsUpdated_ = true;
+}
+
+// Allocate grid/sort related device buffers as needed. Called lazily from render().
+bool ParticleRenderer::ensureGridBuffers(unsigned int numParticles, unsigned int numCells) {
+	// If allocations already match sizes, nothing to do.
+	if (m_gridAllocParticles_ == numParticles && m_gridAllocCells_ == numCells) return true;
+
+	// free previous
+	if (m_dGridParticleHash_) { cudaFree(m_dGridParticleHash_); m_dGridParticleHash_ = nullptr; }
+	if (m_dGridParticleIndex_) { cudaFree(m_dGridParticleIndex_); m_dGridParticleIndex_ = nullptr; }
+	if (m_dCellStart_) { cudaFree(m_dCellStart_); m_dCellStart_ = nullptr; }
+	if (m_dCellEnd_) { cudaFree(m_dCellEnd_); m_dCellEnd_ = nullptr; }
+	if (m_dSortedPos_) { cudaFree(m_dSortedPos_); m_dSortedPos_ = nullptr; }
+	if (m_dSortedVel_) { cudaFree(m_dSortedVel_); m_dSortedVel_ = nullptr; }
+
+	cudaError_t err = cudaSuccess;
+
+	if (numParticles > 0) {
+		err = cudaMalloc(&m_dGridParticleHash_, sizeof(unsigned int) * (size_t)numParticles);
+		if (err != cudaSuccess) { std::cerr << "cudaMalloc m_dGridParticleHash_ failed: " << cudaGetErrorString(err) << "\n"; return false; }
+		err = cudaMalloc(&m_dGridParticleIndex_, sizeof(unsigned int) * (size_t)numParticles);
+		if (err != cudaSuccess) { std::cerr << "cudaMalloc m_dGridParticleIndex_ failed: " << cudaGetErrorString(err) << "\n"; return false; }
+		// sorted pos/vel: 3 floats per particle
+		err = cudaMalloc(&m_dSortedPos_, sizeof(float) * 3u * (size_t)numParticles);
+		if (err != cudaSuccess) { std::cerr << "cudaMalloc m_dSortedPos_ failed: " << cudaGetErrorString(err) << "\n"; return false; }
+		err = cudaMalloc(&m_dSortedVel_, sizeof(float) * 3u * (size_t)numParticles);
+		if (err != cudaSuccess) { std::cerr << "cudaMalloc m_dSortedVel_ failed: " << cudaGetErrorString(err) << "\n"; return false; }
+	}
+
+	if (numCells > 0) {
+		err = cudaMalloc(&m_dCellStart_, sizeof(unsigned int) * (size_t)numCells);
+		if (err != cudaSuccess) { std::cerr << "cudaMalloc m_dCellStart_ failed: " << cudaGetErrorString(err) << "\n"; return false; }
+		err = cudaMalloc(&m_dCellEnd_, sizeof(unsigned int) * (size_t)numCells);
+		if (err != cudaSuccess) { std::cerr << "cudaMalloc m_dCellEnd_ failed: " << cudaGetErrorString(err) << "\n"; return false; }
+	}
+
+	m_gridAllocParticles_ = numParticles;
+	m_gridAllocCells_ = numCells;
+
+	return true;
 }
