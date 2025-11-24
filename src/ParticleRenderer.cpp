@@ -79,6 +79,19 @@ namespace {
             std::cerr << "CUDA error at " << where << ": " << cudaGetErrorString(err) << "\n";
         }
     }
+
+    // Utility: next power of two (>= v)
+    static unsigned int nextPow2(unsigned int v) {
+        if (v <= 1) return 1u;
+        v--;
+        v |= v >> 1;
+        v |= v >> 2;
+        v |= v >> 4;
+        v |= v >> 8;
+        v |= v >> 16;
+        v++;
+        return v;
+    }
 }
 
 ParticleRenderer::ParticleRenderer(int numParticles)
@@ -89,11 +102,16 @@ ParticleRenderer::ParticleRenderer(int numParticles)
 
     // compute grid size from simulation box and support radius
     glm::vec3 boxSize = gridBoxMax_ - gridBoxMin_;
-    m_params.gridSize.x = static_cast<unsigned int>(std::ceil(boxSize.x / (2.0f * particleRadius_)));
-    m_params.gridSize.y = static_cast<unsigned int>(std::ceil(boxSize.y / (2.0f * particleRadius_)));
-    m_params.gridSize.z = static_cast<unsigned int>(std::ceil(boxSize.z / (2.0f * particleRadius_)));
+    // use cell size = 2 * particleRadius_, then round up to next power of two for each dimension
+    const float cellSize = 2.0f * particleRadius_;
+    unsigned int rawX = static_cast<unsigned int>(std::max(1u, static_cast<unsigned int>(std::ceil(boxSize.x / cellSize))));
+    unsigned int rawY = static_cast<unsigned int>(std::max(1u, static_cast<unsigned int>(std::ceil(boxSize.y / cellSize))));
+    unsigned int rawZ = static_cast<unsigned int>(std::max(1u, static_cast<unsigned int>(std::ceil(boxSize.z / cellSize))));
+    m_params.gridSize.x = nextPow2(rawX);
+    m_params.gridSize.y = nextPow2(rawY);
+    m_params.gridSize.z = nextPow2(rawZ);
 
-    m_params.cellSize = 2.0f * particleRadius_;
+    m_params.cellSize = cellSize;
 
     m_params.worldOrigin.x = gridBoxMin_.x; 
     m_params.worldOrigin.y = gridBoxMin_.y; 
@@ -102,6 +120,9 @@ ParticleRenderer::ParticleRenderer(int numParticles)
     m_params.worldSize.x = boxSize.x;
     m_params.worldSize.y = boxSize.y;
     m_params.worldSize.z = boxSize.z;
+
+    // cache number of grid cells
+    m_numGridCells_ = m_params.gridSize.x * m_params.gridSize.y * m_params.gridSize.z;
 
     m_params.numParticles = numParticles;
     m_params.maxParticlesPerCell = 64u;
@@ -526,6 +547,11 @@ void ParticleRenderer::UpdateGrid(glm::vec3& boxSize)
 	m_params.gridSize.x = static_cast<unsigned int>(std::max(1u, static_cast<unsigned int>(std::ceil(boxSize.x / m_params.cellSize))));
 	m_params.gridSize.y = static_cast<unsigned int>(std::max(1u, static_cast<unsigned int>(std::ceil(boxSize.y / m_params.cellSize))));
 	m_params.gridSize.z = static_cast<unsigned int>(std::max(1u, static_cast<unsigned int>(std::ceil(boxSize.z / m_params.cellSize))));
+
+	// ensure each grid dimension is a power of two (required by the bitmask wrap in the CUDA kernels)
+	m_params.gridSize.x = nextPow2(m_params.gridSize.x);
+	m_params.gridSize.y = nextPow2(m_params.gridSize.y);
+	m_params.gridSize.z = nextPow2(m_params.gridSize.z);
 
 	// update number of grid cells cache
 	m_numGridCells_ = m_params.gridSize.x * m_params.gridSize.y * m_params.gridSize.z;

@@ -80,7 +80,7 @@ private:
 	// fluid parameters
     float ui_restDensity_{ 1000.0f };
     float ui_viscosity_{ 0.5f };
-	float ui_bulkModulus_{ 1.0f };
+	float ui_bulkModulus_{ 1000f };
 
 	// ui_simSpeed_ scales the timestep passed to the simulator (1.0 = realtime).
 // ui_maxFps_ when > 0 enforces a maximum framerate (frames per second).
