@@ -57,6 +57,8 @@ add_executable(CudaParticles
     src/ParticleRenderer.h
     src/particle_simulator.h
     src/simulation_params.h
+    src/hashgrid_functions.h
+   
 
 
     # ParticleRenderWindow (UI + window wrapper)
@@ -77,6 +79,10 @@ add_executable(CudaParticles
 
     src/fluid_renderer_kernel.cu
     src/particle_simulator.cu
+    src/hashgrid_functions.cu
+    src/cuda_params.cu
+
+    src/helper_functions.cuh
 
 )
 

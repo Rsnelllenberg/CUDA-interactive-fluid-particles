@@ -1,7 +1,7 @@
 #include "ParticleRenderWindow.h"
 
 int main() {
-    const int numParticles = 2048;
+    const int numParticles = 10000;
     ParticleRenderWindow win(numParticles, 1280, 720, "CUDA Particles (3D) - UI");
     if (!win.init()) {
         return -1;

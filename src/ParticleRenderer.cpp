@@ -10,6 +10,7 @@
 #include "ParticleRenderer.h"
 #include "particle_simulator.h"
 #include "fluid_renderer_kernel.h"
+#include "hashgrid_functions.h"
 
 
 namespace {
@@ -128,7 +129,8 @@ ParticleRenderer::ParticleRenderer(int numParticles)
     m_params.maxParticlesPerCell = 64u;
 
     // material / fluid parameters
-    m_params.refMass = 1e4f;      // map rest density UI to refMass (user can adjust via setRestDensity)
+    m_params.particleMass = 1.0f;      // map rest density UI to refMass (user can adjust via setRestDensity)
+	m_params.restDensity = 2.75;    // reasonable default rest density (water)
     m_params.bulk_modulus = 1e3f; // reasonable default bulk modulus
     m_params.viscosity = 0.1f; // viscosity coefficient
 
@@ -324,10 +326,17 @@ void ParticleRenderer::setGravity(float g) {
 	setSimParams(&m_params);
 }
 
-void ParticleRenderer::setRefMass(float refMass)
+void ParticleRenderer::setParticleMass(float particleMass)
 {
-    m_params.refMass = refMass;
+    m_params.particleMass = particleMass;
     setSimParams(&m_params);
+}
+
+
+void ParticleRenderer::setRestDenstity(float ui_restDensity_)
+{
+	m_params.restDensity = ui_restDensity_;
+	setSimParams(&m_params);
 }
 
 void ParticleRenderer::setViscosity(float v)
@@ -434,46 +443,47 @@ void ParticleRenderer::render(float dt) {
 
 void ParticleRenderer::particleVolumeRenderer(float3 bboxMin, float3 bboxMax)
 {
-	// Determine which particle pointer to pass into CUDA: only pass if we actually have particles
-	const float* particlesPtr = nullptr;
-	int numParts = 0;
-	if (particle_pos_buffer && particleCount_ > 0) {
-		particlesPtr = particle_pos_buffer;
-		numParts = particleCount_;
-	}
+    // Determine which particle pointer to pass into CUDA: only pass if we actually have particles
+    const float* particlesPtr = nullptr;
+    int numParts = 0;
+    if (particle_pos_buffer && particleCount_ > 0) {
+        particlesPtr = particle_pos_buffer;
+        numParts = particleCount_;
+    }
 
-	// Map PBO into CUDA address space (get linear device pointer)
-	void* devPtr = nullptr;
-	size_t mappedSize = 0;
-	cudaError_t cerr = cudaGraphicsMapResources(1, &cudaPboResource_, 0);
-	if (cerr != cudaSuccess) {
-		std::cerr << "cudaGraphicsMapResources failed: " << cudaGetErrorString(cerr) << "\n";
-		return;
-	}
+    // Map PBO into CUDA address space (get linear device pointer)
+    void* devPtr = nullptr;
+    size_t mappedSize = 0;
+    cudaError_t cerr = cudaGraphicsMapResources(1, &cudaPboResource_, 0);
+    if (cerr != cudaSuccess) {
+        std::cerr << "cudaGraphicsMapResources failed: " << cudaGetErrorString(cerr) << "\n";
+        return;
+    }
 
-	cerr = cudaGraphicsResourceGetMappedPointer(&devPtr, &mappedSize, cudaPboResource_);
-	if (cerr != cudaSuccess) {
-		std::cerr << "cudaGraphicsResourceGetMappedPointer failed: " << cudaGetErrorString(cerr) << "\n";
-		cudaGraphicsUnmapResources(1, &cudaPboResource_, 0);
-		return;
-	}
+    cerr = cudaGraphicsResourceGetMappedPointer(&devPtr, &mappedSize, cudaPboResource_);
+    if (cerr != cudaSuccess) {
+        std::cerr << "cudaGraphicsResourceGetMappedPointer failed: " << cudaGetErrorString(cerr) << "\n";
+        cudaGraphicsUnmapResources(1, &cudaPboResource_, 0);
+        return;
+    }
 
-	// compute inverse PV and pass to CUDA (column-major)
-	glm::mat4 invPV = glm::inverse(pvMatrix_);
-	const float* invPVptr = glm::value_ptr(invPV);
+    // compute inverse PV and pass to CUDA (column-major)
+    glm::mat4 invPV = glm::inverse(pvMatrix_);
+    const float* invPVptr = glm::value_ptr(invPV);
 
-	// Ask CUDA to fill the mapped linear buffer (uchar4 per pixel) with volume rendering
-	// Pass particle pointer and metadata (or nullptr to use procedural fallback)
-	launchVolumeFromPBO(devPtr, texW_, texH_, invPVptr,
-		particlesPtr, numParts, particleRadius_,
-		bboxMin, bboxMax);
+    // Ask CUDA to fill the mapped linear buffer (uchar4 per pixel) with volume rendering
+    // Pass particle pointer and metadata (or nullptr to use procedural fallback).
+    // New: also pass the sorted positions + grid cell start/end so the renderer can use the hash grid.
+    launchVolumeFromPBO(devPtr, texW_, texH_, invPVptr,
+        particlesPtr, numParts, particleRadius_,
+        bboxMin, bboxMax,
+        m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
 
-	// Unmap PBO so GL can use it
-	cerr = cudaGraphicsUnmapResources(1, &cudaPboResource_, 0);
-	if (cerr != cudaSuccess) {
-		std::cerr << "cudaGraphicsUnmapResources failed: " << cudaGetErrorString(cerr) << "\n";
-	}
-
+    // Unmap PBO so GL can use it
+    cerr = cudaGraphicsUnmapResources(1, &cudaPboResource_, 0);
+    if (cerr != cudaSuccess) {
+        std::cerr << "cudaGraphicsUnmapResources failed: " << cudaGetErrorString(cerr) << "\n";
+    }
 }
 
 
@@ -488,24 +498,24 @@ void ParticleRenderer::updateParticles(float dt)
 			std::cerr << "Failed to allocate grid buffers\n";
 		}
 		else {
-			// integrate particle positions/velocities
-			integrateSystem(particle_pos_buffer, particle_velocity_buffer, dt, static_cast<unsigned int>(particleCount_));
-			hashIsUpdated_ = false;
-
-			updateParticleHash();
-
 
 			//// process collisions / neighbor interactions
 			//// NOTE: collide now expects deltaTime as last parameter
-			collide(particle_velocity_buffer,
-				m_dSortedPos_,
-				m_dSortedVel_,
-				m_dGridParticleIndex_,
-				m_dCellStart_,
-				m_dCellEnd_,
-				static_cast<unsigned int>(particleCount_),
-				m_numGridCells_,
+			simulateSPH(particle_velocity_buffer,
+                particle_pos_buffer,
+                m_dSortedPos_,
+                m_dSortedVel_,
+                m_dGridParticleHash_,
+                m_dGridParticleIndex_,
+                m_dCellStart_,
+                m_dCellEnd_,
+                static_cast<unsigned int>(particleCount_),
+                m_numGridCells_,
 				dt);
+
+			hashIsUpdated_ = false;
+
+			updateParticleHash();
 		}
 	}
 }

@@ -22,7 +22,7 @@ public:
 	void setSimulationBox(const glm::vec3& boxMin, const glm::vec3& boxMax);
 	void setParticleRadius(float supportRadius);
 	void setGravity(float g);
-	void setRefMass(float refMass);
+	void setParticleMass(float particleMass);
 	void setViscosity(float v);
 	void setBulkModulus(float k);
 
@@ -94,4 +94,6 @@ private:
 
 
     bool hashIsUpdated_{ false };
+public:
+    void setRestDenstity(float ui_restDensity_);
 };

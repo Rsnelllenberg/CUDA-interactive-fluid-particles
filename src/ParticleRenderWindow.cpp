@@ -105,19 +105,59 @@ bool ParticleRenderWindow::init() {
     if (numParticles_ > 0) {
         std::vector<glm::vec3> pts;
         pts.reserve(numParticles_);
-        int dim = static_cast<int>(std::ceil(std::cbrt((double)numParticles_)));
-        float extent = 0.8f; // spread particles inside [-extent, extent]
-        float spacing = (dim > 1) ? (2.0f * extent / (dim - 1)) : 0.0f;
-        for (int z = 0; z < dim && (int)pts.size() < numParticles_; ++z) {
-            for (int y = 0; y < dim && (int)pts.size() < numParticles_; ++y) {
-                for (int x = 0; x < dim && (int)pts.size() < numParticles_; ++x) {
-                    float px = -extent + x * spacing;
-                    float py = -extent + y * spacing;
-                    float pz = -extent + z * spacing;
-                    pts.emplace_back(px, py, pz);
+
+        // Use UI box bounds and particle radius to place initial particles inside the simulation box
+        // leaving a margin equal to particle radius so particles do not start outside the box.
+        glm::vec3 innerMin = ui_boxMin_ + glm::vec3(ui_particleRadius_);
+        glm::vec3 innerMax = ui_boxMax_ - glm::vec3(ui_particleRadius_);
+        glm::vec3 innerSize = innerMax - innerMin;
+
+        // If the user provided an inverted or too-small box, fall back to a small centered cluster.
+        bool validBox = (innerSize.x > 0.0f && innerSize.y > 0.0f && innerSize.z > 0.0f);
+
+        if (!validBox) {
+            // fallback: place a small packed cube around box center
+            glm::vec3 center = (ui_boxMin_ + ui_boxMax_) * 0.5f;
+            int dim = static_cast<int>(std::ceil(std::cbrt((double)numParticles_)));
+            float extent = glm::max(0.5f, ui_particleRadius_ * 2.5f);
+            float spacing = (dim > 1) ? (2.0f * extent / (dim - 1)) : 0.0f;
+            for (int z = 0; z < dim && (int)pts.size() < numParticles_; ++z) {
+                for (int y = 0; y < dim && (int)pts.size() < numParticles_; ++y) {
+                    for (int x = 0; x < dim && (int)pts.size() < numParticles_; ++x) {
+                        float px = center.x - extent + x * spacing;
+                        float py = center.y - extent + y * spacing;
+                        float pz = center.z - extent + z * spacing;
+                        pts.emplace_back(px, py, pz);
+                    }
+                }
+            }
+        } else {
+            // spacing base is at least twice the particle radius to avoid initial overlap
+            float baseSpacing = 2.0f * ui_particleRadius_;
+            if (baseSpacing <= 1e-5f) baseSpacing = 1e-5f;
+
+            // compute number of samples along each axis (at least 1)
+            int nx = std::max(1, (int)std::floor(innerSize.x / baseSpacing) + 1);
+            int ny = std::max(1, (int)std::floor(innerSize.y / baseSpacing) + 1);
+            int nz = std::max(1, (int)std::floor(innerSize.z / baseSpacing) + 1);
+
+            // compute actual spacing to evenly fill available inner size
+            float stepX = (nx > 1) ? (innerSize.x / (nx - 1)) : 0.0f;
+            float stepY = (ny > 1) ? (innerSize.y / (ny - 1)) : 0.0f;
+            float stepZ = (nz > 1) ? (innerSize.z / (nz - 1)) : 0.0f;
+
+            for (int z = 0; z < nz && (int)pts.size() < numParticles_; ++z) {
+                for (int y = 0; y < ny && (int)pts.size() < numParticles_; ++y) {
+                    for (int x = 0; x < nx && (int)pts.size() < numParticles_; ++x) {
+                        float px = innerMin.x + x * stepX;
+                        float py = innerMin.y + y * stepY;
+                        float pz = innerMin.z + z * stepZ;
+                        pts.emplace_back(px, py, pz);
+                    }
                 }
             }
         }
+
         renderer_.uploadParticles(pts);
     }
 
@@ -133,12 +173,14 @@ bool ParticleRenderWindow::init() {
 
     uiSimParams_.particleRadius = ui_particleRadius_;
     uiSimParams_.gravity = ui_gravity_;
-	uiSimParams_.refMass = ui_restDensity_; // map rest density to refMass
+    uiSimParams_.particleMass = ui_particleMass_;
+	uiSimParams_.restDensity = ui_restDensity_;
 	uiSimParams_.viscosity = ui_viscosity_;
 	uiSimParams_.bulk_modulus = ui_bulkModulus_;
 
 	// push initial fluid params into renderer
-	renderer_.setRefMass(ui_restDensity_);
+	renderer_.setRestDenstity(ui_restDensity_);
+	renderer_.setParticleMass(ui_particleMass_);
 	renderer_.setViscosity(ui_viscosity_);
 	renderer_.setSimulationBox(ui_boxMin_, ui_boxMax_);
 	renderer_.setParticleRadius(ui_particleRadius_);
@@ -189,6 +231,9 @@ void ParticleRenderWindow::scrollCallback(GLFWwindow* w, double /*xoff*/, double
 void ParticleRenderWindow::drawUI() {
     ImGui::Begin("Scene Parameters");
 
+    // show FPS at the top of the window
+    ImGui::Text("FPS: %.1f (%.2f ms)", ui_fps_, ui_frameTimeMs_);
+
     ImGui::PushItemWidth(120);
 
     ImGui::Text("Box bounds");
@@ -214,10 +259,14 @@ void ParticleRenderWindow::drawUI() {
     // Fluid parameters (exposed to UI)
     ImGui::Separator();
     ImGui::Text("Fluid parameters");
-    if (ImGui::DragFloat("Rest density", &ui_restDensity_, 1.0f, 0.01f, 1e5f, "%.3f")) {
+    if (ImGui::DragFloat("Rest density", &ui_restDensity_, 0.1f, 0.01f, 1e5f, "%.3f")) {
         if (ui_restDensity_ < 0.01f) ui_restDensity_ = 0.01f;
-        renderer_.setRefMass(ui_restDensity_);
+        renderer_.setRestDenstity(ui_restDensity_);
     }
+	if (ImGui::DragFloat("Particle Mass", &ui_particleMass_, 0.1f, 0.1f, 1e6f, "%.3f")) {
+        if (ui_particleMass_ < 0.1f) ui_particleMass_ = 0.1f;
+        renderer_.setParticleMass(ui_particleMass_);
+	}
     if (ImGui::DragFloat("Viscosity", &ui_viscosity_, 0.01f, 0.0f, 10.0f, "%.3f")) {
         if (ui_viscosity_ < 0.0f) ui_viscosity_ = 0.0f;
         renderer_.setViscosity(ui_viscosity_);
@@ -264,13 +313,30 @@ void ParticleRenderWindow::rebuildPV() {
 }
 
 void ParticleRenderWindow::updateCamera(float dt) {
-    // Keyboard pan (WASD Q/E)
+    // Keyboard pan (WASD Q/E) - now relative to the camera orientation (uses camera forward/right vectors).
     const float panSpeedBase = 2.0f;
     float panSpeed = panSpeedBase * dt * glm::max(1.0f, cam_.distance * 0.25f);
-    if (glfwGetKey(window_, GLFW_KEY_W) == GLFW_PRESS) cam_.target += glm::vec3(0.0f, 0.0f, -1.0f) * panSpeed;
-    if (glfwGetKey(window_, GLFW_KEY_S) == GLFW_PRESS) cam_.target += glm::vec3(0.0f, 0.0f, 1.0f) * panSpeed;
-    if (glfwGetKey(window_, GLFW_KEY_A) == GLFW_PRESS) cam_.target += glm::vec3(-1.0f, 0.0f, 0.0f) * panSpeed;
-    if (glfwGetKey(window_, GLFW_KEY_D) == GLFW_PRESS) cam_.target += glm::vec3(1.0f, 0.0f, 0.0f) * panSpeed;
+
+    // Recompute camera position & basis (same math as rebuildPV) to derive forward/right vectors.
+    float cy = cosf(cam_.pitch);
+    glm::vec3 camOffset = glm::vec3(sinf(cam_.yaw) * cy, sinf(cam_.pitch), cosf(cam_.yaw) * cy) * cam_.distance;
+    glm::vec3 camPos = cam_.target + camOffset;
+
+    // forward: direction from camera to target (includes pitch)
+    glm::vec3 forward = glm::normalize(cam_.target - camPos);
+    // right: perpendicular to forward and world up
+    const glm::vec3 worldUp(0.0f, 1.0f, 0.0f);
+    glm::vec3 right = glm::normalize(glm::cross(forward, worldUp));
+    if (!std::isfinite(right.x) || !std::isfinite(right.y) || !std::isfinite(right.z)) {
+        // fallback to yaw-only basis if cross produced NaNs (e.g., degenerate forward)
+        right = glm::normalize(glm::vec3(cosf(cam_.yaw), 0.0f, -sinf(cam_.yaw)));
+    }
+
+    if (glfwGetKey(window_, GLFW_KEY_W) == GLFW_PRESS) cam_.target += forward * panSpeed;
+    if (glfwGetKey(window_, GLFW_KEY_S) == GLFW_PRESS) cam_.target -= forward * panSpeed;
+    if (glfwGetKey(window_, GLFW_KEY_A) == GLFW_PRESS) cam_.target -= right * panSpeed;
+    if (glfwGetKey(window_, GLFW_KEY_D) == GLFW_PRESS) cam_.target += right * panSpeed;
+    // Q/E remain world vertical movement
     if (glfwGetKey(window_, GLFW_KEY_Q) == GLFW_PRESS) cam_.target += glm::vec3(0.0f, -1.0f, 0.0f) * panSpeed;
     if (glfwGetKey(window_, GLFW_KEY_E) == GLFW_PRESS) cam_.target += glm::vec3(0.0f, 1.0f, 0.0f) * panSpeed;
 }
@@ -322,17 +388,27 @@ int ParticleRenderWindow::run() {
 
         glfwSwapBuffers(window_);
 
-        // Enforce max FPS if requested (ui_maxFps_ > 0)
+        // Compute time and enforce max FPS if requested (ui_maxFps_ > 0).
+        // We measure the full frame duration including any sleep we do to cap FPS.
+        double frameEndBeforeSleep = glfwGetTime();
+        double frameDurationBeforeSleep = frameEndBeforeSleep - frameStart;
         if (ui_maxFps_ > 0) {
-            double frameEnd = glfwGetTime();
-            double frameDuration = frameEnd - frameStart;
             double targetFrame = 1.0 / (double)ui_maxFps_;
-            if (frameDuration < targetFrame) {
-                double sleepSecs = targetFrame - frameDuration;
-                auto sleepDur = std::chrono::duration<double>(sleepSecs);
-                std::this_thread::sleep_for(sleepDur);
+            if (frameDurationBeforeSleep < targetFrame) {
+                double sleepSecs = targetFrame - frameDurationBeforeSleep;
+                std::this_thread::sleep_for(std::chrono::duration<double>(sleepSecs));
             }
         }
+
+        // final measured frame duration (includes sleep)
+        double frameEnd = glfwGetTime();
+        double frameDuration = frameEnd - frameStart;
+
+        // update smoothed FPS and ms (exponential moving average)
+        double instFps = (frameDuration > 0.0) ? (1.0 / frameDuration) : 0.0;
+        double alpha = fpsSmoothing_;
+        ui_fps_ = ui_fps_ * (1.0 - alpha) + instFps * alpha;
+        ui_frameTimeMs_ = ui_frameTimeMs_ * (1.0 - alpha) + (frameDuration * 1000.0) * alpha;
     }
 
     return 0;

@@ -17,13 +17,14 @@ struct SimParams
     uint numParticles;
     uint maxParticlesPerCell;
 
-    float refMass;
+    float particleMass;
+    float restDensity;
     float bulk_modulus;
     float viscosity;
     float gravity; // We only consider gravity in the y-axis for now
 
-
-
 };
+
+
 
 #endif // SIMULATION_PARAMS_H

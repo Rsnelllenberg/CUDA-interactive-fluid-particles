@@ -72,15 +72,16 @@ private:
     CameraState cam_;
 
     // UI-controlled parameters (copy of renderer internals we expose)
-    glm::vec3 ui_boxMin_{ -1.0f, -1.0f, -1.0f };
-    glm::vec3 ui_boxMax_{  1.0f,  1.0f,  1.0f };
-    float ui_particleRadius_{ 0.1f };
+    glm::vec3 ui_boxMin_{ -15.0f, -8.0f, -8.0f };
+    glm::vec3 ui_boxMax_{  15.0f,  8.0f,  8.0f };
+    float ui_particleRadius_{ 0.7f };
     float ui_gravity_{ 9.81f };
 
 	// fluid parameters
-    float ui_restDensity_{ 1000.0f };
-    float ui_viscosity_{ 0.5f };
-	float ui_bulkModulus_{ 1000f };
+	float ui_particleMass_{ 1.0 };
+    float ui_restDensity_{ 3.0f };
+    float ui_viscosity_{ 1.0f };
+	float ui_bulkModulus_{ 1000.0f };
 
 	// ui_simSpeed_ scales the timestep passed to the simulator (1.0 = realtime).
 // ui_maxFps_ when > 0 enforces a maximum framerate (frames per second).
@@ -92,4 +93,9 @@ private:
 
     // local copy of SimParams exposed to UI; kept in sync with renderer via setSimParams()
     SimParams uiSimParams_{};
+
+    // FPS display / smoothing (updated each frame in run())
+    double ui_fps_{ 0.0 };           // smoothed FPS value
+    double ui_frameTimeMs_{ 0.0 };   // smoothed frame time in ms
+    double fpsSmoothing_{ 0.08 };    // smoothing factor (alpha) for EMA
 };
