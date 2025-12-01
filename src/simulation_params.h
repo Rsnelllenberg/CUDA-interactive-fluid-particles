@@ -8,7 +8,7 @@ typedef unsigned int uint;
 struct SimParams
 {
     float  particleRadius;
-	float  cellSize; // usually 2.0 * particleRadius
+	float  cellSize; // tries to get 2.0 * particleRadius, but rounded to power of two
     uint3  gridSize;
 
 	float3 worldOrigin;

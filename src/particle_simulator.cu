@@ -115,49 +115,13 @@ struct predict_to_buf_function
 
 // ---------------------- SPH helper device functions and kernels ----------------------
 //
-// Two-pass SPH: compute densities, then compute forces and write new velocities.
-// Uses cellStart/cellEnd produced earlier for neighbor lookup.
 //
-// Notes:
-// - Support radius h is taken from cudaParams.cellSize (comment in SimParams says cellSize usually 2*particleRadius).
-  // - Mass is taken from cudaParams.refMass.
-  // - Rest density is computed as the average density across particles at each step.
-  // - Pressure stiffness may be taken from cudaParams.bulk_modulus if > 0, otherwise default.
-  // -----------------------------------------------------------------------------------
-
-__device__ inline float poly6_kernel(float r2, float h)
-{
-    // poly6 kernel: W(r) = 315/(64*pi*h^9) * (h^2 - r^2)^3 for 0 <= r <= h
-    const float PI_F = 3.14159265358979323846f;
-    float h2 = h * h;
-    if (r2 >= h2) return 0.0f;
-    float diff = (h2 - r2);
-    // compute normalization factor once (could be optimized further)
-    float h9 = h2 * h2 * h2 * h; // h^8 * h = h^9 (h2^3 * h)
-    // 315/(64*pi*h^9)
-    float factor = 315.0f / (64.0f * PI_F * h9);
-    float diff3 = diff * diff * diff;
-    return factor * diff3;
-}
-
-__device__ inline float3 spiky_gradient(const float3& rVec, float r, float h)
-{
-    // spiky gradient: gradW = -45/(pi*h^6) * (h - r)^2 * r_hat
-    const float PI_F = 3.14159265358979323846f;
-    if (r <= 0.0f || r >= h) return make_float3(0.0f, 0.0f, 0.0f);
-    float coeff = -45.0f / (PI_F * powf(h, 6.0f));
-    float k = (h - r) * (h - r);
-    float invr = 1.0f / r;
-    float3 grad = rVec * (coeff * k * invr);
-    return grad;
-}
-
-__device__ inline float3 very_spiky_gradient(const float3& rVec, float r, float h)
-{
-
-    float3 grad = rVec * powf((1.0f-r)/h, 6.0f);
-    return grad;
-}
+// Implementation notes
+// - Use common WCSPH kernels (poly6 for density, spiky for pressure gradient, viscosity laplacian).
+// - This file previously had simplified/incorrect kernel implementations. The new kernels below
+//   use the standard shapes (unnormalized constants can be tuned with bulk_modulus / viscosity).
+//
+// -----------------------------------------------------------------------------------
 
 __device__ inline float viscosity_laplacian(float r, float h)
 {
@@ -171,6 +135,7 @@ __device__ inline float viscosity_laplacian(float r, float h)
 // Kernel: compute densities for each particle (sorted arrays)
 // Now also atomically accumulates density sum into densitySum[0]
 __global__ void computeDensityD(float* densities,
+    float* near_densities,
     float3* predictedPos,
     uint* cellStart,
     uint* cellEnd,
@@ -179,14 +144,16 @@ __global__ void computeDensityD(float* densities,
     uint index = __umul24(blockIdx.x, blockDim.x) + threadIdx.x;
     if (index >= numParticles) return;
 
-    float3 pos = predictedPos[index];
-    float h = cudaParams.cellSize;
+    float3 posi = predictedPos[index];
+    float h = cudaParams.particleRadius * 2;
+	float h2 = h * h;
     float mass = cudaParams.particleMass;
 
     // Determine grid cell
-    int3 gridPos = calcGridPos(pos);
+    int3 gridPos = calcGridPos(posi);
 
     float density = 0.0f;
+    float near_density = 0.0f;
 
     // Loop over neighbor cells (-1..1 in each axis)
     for (int z = -1; z <= 1; ++z) {
@@ -199,9 +166,13 @@ __global__ void computeDensityD(float* densities,
                 uint end = cellEnd[hash];
                 for (uint j = start; j < end; ++j) {
                     float3 posj = predictedPos[j];
-                    float3 r = pos - posj;
-                    float r2 = dot(r, r);
-                    density += mass * poly6_kernel(r2, h);
+                    float3 r = posi - posj;
+					float r_len2 = dot(r, r);
+					if (h2 <= r_len2) continue;
+
+					float r_len = sqrtf(r_len2);
+                    density += mass * DensityKernel(r_len, h);
+					near_density += mass * NearDensityKernel(r_len, h); // near-density uses spiky kernel
                 }
             }
         }
@@ -210,18 +181,19 @@ __global__ void computeDensityD(float* densities,
     // Ensure non-zero density
     density = max(density, 1e-6f);
     densities[index] = density;
+    near_densities[index] = near_density;
 }
 
 // Kernel: compute forces and update velocities, write back to original order (using gridParticleIndex)
-// restDensity is passed in to compute pressure from density deviations.
 __global__ void computeForcesD(float3* newVelOut, // pointer to original-order velocities (as float3)
-	float3* newPosOut,
+    float3* newPosOut,
     float3* sortedPos,
     float3* sortedVel,
     uint* gridParticleIndex,
     uint* cellStart,
     uint* cellEnd,
     float* densities,
+    float* near_densities,
     uint numParticles,
     float deltaTime)
 {
@@ -230,25 +202,26 @@ __global__ void computeForcesD(float3* newVelOut, // pointer to original-order v
 
     float3 pos = sortedPos[index];
     float3 vel = sortedVel[index];
-    float h = cudaParams.cellSize;
+    float h = cudaParams.particleRadius * 2;
     float mass = cudaParams.particleMass;
-	float restDensity = cudaParams.restDensity;
+    float restDensity = cudaParams.restDensity;
     float mu = cudaParams.viscosity;
 
     // pressure stiffness: allow runtime tuning via bulk_modulus if set (>0), otherwise default
     float pressureStiffness = (cudaParams.bulk_modulus > 0.0f) ? cudaParams.bulk_modulus : 2000.0f;
 
     float density_i = densities[index];
-    float pressure_i = pressureStiffness * max(density_i - restDensity, 0.0f);
+    float near_density_i = near_densities[index];
 
-    float3 forcePressure = make_float3(0.0f, 0.0f, 0.0f);
+    // Pressure and near-pressure based on reference implementation
+    float pressure_i = pressureStiffness * (density_i - restDensity); // PressureFromDensity
+    const float near_force_multiplier = 20.0f; // can be tuned, corresponds to nearPressureMultiplier
+    float near_pressure_i = near_density_i * near_force_multiplier;
+
+    float3 pressureForce = make_float3(0.0f, 0.0f, 0.0f);
     float3 forceViscosity = make_float3(0.0f, 0.0f, 0.0f);
 
     int3 gridPos = calcGridPos(pos);
-
-    // Near-pressure tuning constants (adjust to taste)
-    const float nearRadius = 0.5f * h;          // distance inside which near-pressure acts
-    const float near_force_multiplier = 5;        // strength of the near-pressure repulsion
 
     for (int z = -1; z <= 1; ++z) {
         for (int y = -1; y <= 1; ++y) {
@@ -262,65 +235,98 @@ __global__ void computeForcesD(float3* newVelOut, // pointer to original-order v
                     if (j == index) continue;
                     float3 posj = sortedPos[j];
                     float3 velj = sortedVel[j];
-                    float3 rVec = pos - posj;
-                    float r = sqrtf(dot(rVec, rVec));
-                    if (r >= h) continue;
+
+                    float3 offsetToNeighbour = posj - pos; // neighbourPos - pos
+                    float r = sqrtf(dot(offsetToNeighbour, offsetToNeighbour));
+                    if (r >= h || r <= 0.0f) continue;
 
                     float density_j = densities[j];
-                    float pressure_j = pressureStiffness * max(density_j - restDensity, 0.0f);
+                    float near_density_j = near_densities[j];
 
-                    // pressure force contribution
-                    float3 gradW = spiky_gradient(rVec, r, h);
-                    // symmetric pressure term (note: factor 0.5 to be symmetric)
-                    float pressureTermScalar = -mass * (pressure_i / (density_i * density_i) + pressure_j / (density_j * density_j)) * 0.5f;
-                    forcePressure += gradW * pressureTermScalar;
+                    // neighbour pressures
+                    float pressure_j = pressureStiffness * (density_j - restDensity);
+                    float near_pressure_j = near_density_j * near_force_multiplier;
 
-                    // viscosity contribution
+                    // average pressures (shared)
+                    float sharedPressure = 0.5f * (pressure_i + pressure_j);
+                    float sharedNearPressure = 0.5f * (near_pressure_i + near_pressure_j);
+
+                    // direction from i to neighbour (matches reference)
+                    float3 dir = make_float3(offsetToNeighbour.x / r, offsetToNeighbour.y / r, offsetToNeighbour.z / r);
+
+                    // kernel derivatives
+                    float dW = density_derivative(r, h);
+                    float dnW = near_density_derivative(r, h);
+
+                    const float EPS = 1e-6f;
+
+                    // Pressure contribution: dir * dW * sharedPressure / density_j
+                    if (density_j > EPS) {
+                        float coef = (sharedPressure * dW) / density_j;
+                        pressureForce += dir * coef;
+                    }
+
+                    // Near-pressure contribution: dir * dnW * sharedNearPressure / near_density_j
+                    if (near_density_j > EPS) {
+                        float coefNear = (sharedNearPressure * dnW) / near_density_j;
+						pressureForce += dir * coefNear;
+                    }
+
+                    // viscosity contribution (standard form)
                     float lapVisc = viscosity_laplacian(r, h);
                     forceViscosity += mu * mass * (velj - vel) / density_j * lapVisc;
-
-                    // --- near-pressure (short-range repulsion) to avoid collapse ---
-                    // pressure force contribution
-                    gradW = very_spiky_gradient(rVec, r, h);
-                    forcePressure += gradW * pressureTermScalar * near_force_multiplier;
                 }
             }
         }
     }
 
-    // acceleration = (pressure + viscosity) (note: pressure force already includes negation)
-    float3 accel = (forcePressure + forceViscosity);
-	// add gravity
+    // Combine, divide by particle density (as in reference) and add gravity
+    float3 combined = pressureForce + forceViscosity;
+
+    // acceleration = combined / density_i
+    float3 accel = combined / density_i;
     accel.y += cudaParams.gravity;
 
     // integrate velocity semi-implicitly
     vel += accel * deltaTime;
-	pos += vel * deltaTime;
+    pos += vel * deltaTime;
 
     float3 worldMin = cudaParams.worldOrigin;
-    float3 worldMax = make_float3(cudaParams.worldOrigin.x + cudaParams.worldSize.x,
-        cudaParams.worldOrigin.y + cudaParams.worldSize.y,
-        cudaParams.worldOrigin.z + cudaParams.worldSize.z);
+    float3 worldMax = cudaParams.worldOrigin + cudaParams.worldSize;
 
-    // NOTE: changed boundary handling:
-    //  - ignore particle radius when clamping (prevents artificial sticking at radius offset)
-    //  - apply a damped reflection (restitution) and tangential friction instead of zeroing velocity
-    //  - small velocity threshold to avoid jitter
-    const float restitution = 0.6f; // bounce damping (0..1)
-    const float velEpsilon = 1e-4f;
+    // Improved boundary handling:
+    // - clamp position to the boundary
+    // - compute penetration and a corrective velocity that would remove penetration over one timestep
+    // - ensure the final velocity component points out of the boundary (away from the wall)
+    //   rather than blindly reversing it (which can push the particle back inside on the next tick).
+    const float restitution = 0.9f;       // bounce damping (0..1)
+    const float velEpsilon = 1e-4f;       // threshold to suppress jitter
+    const float pushStrength = 1.0f;      // scale factor for corrective velocity
+    float invDt = 1.0f / max(deltaTime, 1e-6f);
 
     // X axis
     if (pos.x > worldMax.x) {
         float penetration = pos.x - worldMax.x;
         pos.x = worldMax.x;
-        vel.x = -vel.x * restitution;
-        // nudge if tiny velocities cause sticking/jitter
+        // corrective velocity (negative) to remove penetration over one timestep
+        float corrective = -(penetration * invDt * pushStrength);
+        // base: if current velocity points outwards (positive), flip it to point inward with restitution;
+        // otherwise leave as-is (already pointing inward).
+        float base = (vel.x > 0.0f) ? (-vel.x * restitution) : vel.x;
+        // choose the velocity that points more strongly inward (more negative)
+        vel.x = fminf(base, corrective);
         if (fabsf(vel.x) < velEpsilon) vel.x = 0.0f;
     }
     if (pos.x < worldMin.x) {
         float penetration = worldMin.x - pos.x;
         pos.x = worldMin.x;
-        vel.x = -vel.x * restitution;
+        // corrective velocity (positive)
+        float corrective = (penetration * invDt * pushStrength);
+        // base: if current velocity points outwards (negative), flip it to point inward with restitution;
+        // otherwise leave as-is (already pointing inward).
+        float base = (vel.x < 0.0f) ? (-vel.x * restitution) : vel.x;
+        // choose the velocity that points more strongly inward (more positive)
+        vel.x = fmaxf(base, corrective);
         if (fabsf(vel.x) < velEpsilon) vel.x = 0.0f;
     }
 
@@ -328,13 +334,17 @@ __global__ void computeForcesD(float3* newVelOut, // pointer to original-order v
     if (pos.y > worldMax.y) {
         float penetration = pos.y - worldMax.y;
         pos.y = worldMax.y;
-        vel.y = -vel.y * restitution;
+        float corrective = -(penetration * invDt * pushStrength);
+        float base = (vel.y > 0.0f) ? (-vel.y * restitution) : vel.y;
+        vel.y = fminf(base, corrective);
         if (fabsf(vel.y) < velEpsilon) vel.y = 0.0f;
     }
     if (pos.y < worldMin.y) {
         float penetration = worldMin.y - pos.y;
         pos.y = worldMin.y;
-        vel.y = -vel.y * restitution;
+        float corrective = (penetration * invDt * pushStrength);
+        float base = (vel.y < 0.0f) ? (-vel.y * restitution) : vel.y;
+        vel.y = fmaxf(base, corrective);
         if (fabsf(vel.y) < velEpsilon) vel.y = 0.0f;
     }
 
@@ -342,13 +352,17 @@ __global__ void computeForcesD(float3* newVelOut, // pointer to original-order v
     if (pos.z > worldMax.z) {
         float penetration = pos.z - worldMax.z;
         pos.z = worldMax.z;
-        vel.z = -vel.z * restitution;
+        float corrective = -(penetration * invDt * pushStrength);
+        float base = (vel.z > 0.0f) ? (-vel.z * restitution) : vel.z;
+        vel.z = fminf(base, corrective);
         if (fabsf(vel.z) < velEpsilon) vel.z = 0.0f;
     }
     if (pos.z < worldMin.z) {
         float penetration = worldMin.z - pos.z;
         pos.z = worldMin.z;
-        vel.z = -vel.z * restitution;
+        float corrective = (penetration * invDt * pushStrength);
+        float base = (vel.z < 0.0f) ? (-vel.z * restitution) : vel.z;
+        vel.z = fmaxf(base, corrective);
         if (fabsf(vel.z) < velEpsilon) vel.z = 0.0f;
     }
 
@@ -382,7 +396,7 @@ extern "C"
 
     //predictedPos is the actual pos buffer it currently is just the pos 
     void simulateSPH(float* vel_buffer,
-		float* pos_buffer,
+        float* pos_buffer,
         float* sortedPos,
         float* sortedVel,
         uint* gridParticleHash,
@@ -437,10 +451,14 @@ extern "C"
         size_t bytesDens = static_cast<size_t>(numParticles) * sizeof(float);
         checkCudaErrors(cudaMalloc((void**)&d_densities, bytesDens));
 
+        float* d_near_densities = nullptr;
+        size_t bytesNearDens = static_cast<size_t>(numParticles) * sizeof(float);
+        checkCudaErrors(cudaMalloc((void**)&d_near_densities, bytesNearDens));
+
         {
             uint numThreads = 0, numBlocks = 0;
             computeGridSize(numParticles, 256, numBlocks, numThreads);
-            computeDensityD <<< numBlocks, numThreads >>> (d_densities, (float3*)sortedPos, cellStart, cellEnd, numParticles);
+            computeDensityD <<< numBlocks, numThreads >>> (d_densities, d_near_densities, (float3*)sortedPos, cellStart, cellEnd, numParticles);
             getLastCudaError("Kernel execution failed: computeDensityD");
         }
 
@@ -463,12 +481,13 @@ extern "C"
             uint numThreads = 0, numBlocks = 0;
             computeGridSize(numParticles, 256, numBlocks, numThreads);
             computeForcesD <<< numBlocks, numThreads >>> ((float3*)vel_buffer, (float3*)pos_buffer, (float3*)sortedPos, (float3*)sortedVel,
-                gridParticleIndex, cellStart, cellEnd, d_densities, numParticles, deltaTime);
+                gridParticleIndex, cellStart, cellEnd, d_densities, d_near_densities, numParticles, deltaTime);
             getLastCudaError("Kernel execution failed: computeForcesD");
         }
 
         // 7) cleanup temporaries
         cudaFree(d_densities);
+        cudaFree(d_near_densities);
         cudaFree(d_predicted_pos);
         cudaFree(d_predicted_vel);
     }

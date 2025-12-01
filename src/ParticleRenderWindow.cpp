@@ -133,7 +133,7 @@ bool ParticleRenderWindow::init() {
             }
         } else {
             // spacing base is at least twice the particle radius to avoid initial overlap
-            float baseSpacing = 2.0f * ui_particleRadius_;
+            float baseSpacing = ui_particleRadius_ * 1.3f;
             if (baseSpacing <= 1e-5f) baseSpacing = 1e-5f;
 
             // compute number of samples along each axis (at least 1)

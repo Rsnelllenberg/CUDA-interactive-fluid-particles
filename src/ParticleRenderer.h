@@ -63,6 +63,10 @@ private:
     GLuint pbo_{0};
     cudaGraphicsResource* cudaPboResource_{nullptr};
 
+    // OpenGL cubemap used as environment map (registered with CUDA)
+    GLuint cubeMapGL_{0};
+    cudaGraphicsResource* cudaEnvResource_{nullptr};
+
     // shader program for textured quad
     GLuint shaderProgram_{0};
     GLint uTexLoc_{-1};

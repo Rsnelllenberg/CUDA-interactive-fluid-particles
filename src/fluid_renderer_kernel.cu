@@ -98,13 +98,16 @@ __device__ float sampleDensityProcedural(float3 pos) {
 __device__ float sampleDensityFromParticlesGrid(const float* d_sortedPos_xyz, const unsigned int* cellStart, const unsigned int* cellEnd, int numParticles, float3 p, float supportRadius)
 {
     if (!d_sortedPos_xyz || !cellStart || !cellEnd || numParticles <= 0) return 0.0f;
-    const float h = supportRadius;
-    const float h2 = h * h;
-    float density = 0.0f;
 
     int3 gridPos = calcGridPos(p);
+    float h = cudaParams.particleRadius * 2;
+    float h2 = h * h;
+    float mass = cudaParams.particleMass;
 
-    // search 3x3x3 neighbor cells (same radius used in particle_simulator)
+    float density = 0.0f;
+    float near_density = 0.0f;
+
+    // Loop over neighbor cells (-1..1 in each axis)
     for (int z = -1; z <= 1; ++z) {
         for (int y = -1; y <= 1; ++y) {
             for (int x = -1; x <= 1; ++x) {
@@ -114,18 +117,16 @@ __device__ float sampleDensityFromParticlesGrid(const float* d_sortedPos_xyz, co
                 if (start == 0xffffffffu) continue;
                 uint end = cellEnd[hash];
                 for (uint j = start; j < end; ++j) {
-                    // read sorted pos
                     float px = d_sortedPos_xyz[3 * j + 0];
                     float py = d_sortedPos_xyz[3 * j + 1];
                     float pz = d_sortedPos_xyz[3 * j + 2];
-                    float3 pp = make_float3(px, py, pz);
-                    float3 diff = p - pp;
-                    float r2 = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
-                    if (r2 >= h2) continue;
-                    float r = sqrtf(r2 + 1e-12f);
-                    float q = fmaxf(0.0f, 1.0f - r / h);
-                    float w = q * q * q; // (1 - r/h)^3
-                    density += w;
+                    float3 posj = make_float3(px, py, pz);
+                    float3 r = p - posj;
+                    float r_len2 = dot(r, r);
+                    if (h2 <= r_len2) continue;
+
+                    float r_len = sqrtf(r_len2);
+                    density += mass * DensityKernel(r_len, h);
                 }
             }
         }
@@ -133,8 +134,6 @@ __device__ float sampleDensityFromParticlesGrid(const float* d_sortedPos_xyz, co
     return density;
 }
 
-// Device helper: sample density at world-space position from particle set (naive O(N))
-// kept for fallback
 __device__ float sampleDensityFromParticles_naive(const float* d_particles_xyz, int numParticles, float3 p, float supportRadius) {
     if (!d_particles_xyz || numParticles <= 0) return 0.0f;
     const float h = supportRadius;
@@ -148,10 +147,8 @@ __device__ float sampleDensityFromParticles_naive(const float* d_particles_xyz, 
         float3 diff = p - pp;
         float r2 = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
         if (r2 >= h2) continue;
-        float r = sqrtf(r2 + 1e-12f);
-        float q = fmaxf(0.0f, 1.0f - r / h);
-        float w = q * q * q; // (1 - r/h)^3
-        density += w; // mass = 1 in demo
+        // Use same poly6-style kernel as the simulator (unnormalized): (h^2 - r^2)^3
+        density += poly6_kernel_from_r2(r2, h);
     }
     return density;
 }
@@ -203,8 +200,9 @@ __global__ void volumeKernelDebug(uchar4* buf, int w, int h, Mat4 invPV,
     }
 
     
-	float dt = cudaParams.particleRadius * 0.5f; // step size
+	float dt = cudaParams.particleRadius * 0.2f; // step size
     const int steps = (tfar - tnear) / dt;
+    float alpha = 2.0f / steps;
     float t = tnear;
 
     float3 accumColor = make_float3(0.0f, 0.0f, 0.0f);
@@ -253,11 +251,9 @@ __global__ void volumeKernelDebug(uchar4* buf, int w, int h, Mat4 invPV,
         }
 
         // heuristic normalization for opacity (preserve previous visual opacity behavior)
-        float densityForOpacity = clamp(kernelSum * 1.5f, 0.0f, 1.0f);
-        float opacity = 1.0f - expf(-densityForOpacity * 1.5f * dt * 10.0f);
         float oneMinusA = 1.0f - accumAlpha;
-        accumColor = accumColor + sampleCol * (opacity * oneMinusA);
-        accumAlpha += opacity * oneMinusA;
+        accumColor = accumColor + sampleCol * (alpha * oneMinusA);
+        accumAlpha += alpha * oneMinusA;
 
         if (accumAlpha >= 0.995f) break;
         t += dt;
@@ -345,107 +341,45 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
         return;
     }
 
-    // step size (slightly finer for water effect)
+    // step size (kept simple)
     float dt = cudaParams.particleRadius * 0.35f;
     int steps = max(1, (int)((tfar - tnear) / dt));
     float t = tnear;
 
+    // simple threshold: if density (relative to restDensity) is >= this -> semi-transparent blue contribution
+    const float waterThresholdRel = 1.1f;
+
     float3 accumColor = make_float3(0.0f, 0.0f, 0.0f);
     float accumAlpha = 0.0f;
-
-    // water detection threshold (relative to reference/rest density)
-    const float waterThresholdRel = 0.7f; // treat as water if density >= 90% of restDensity
-
-    // refractive indices
-    const float etaAir = 1.0f;
-    const float etaWater = 1.333f;
-    const float etaRatio = etaAir / etaWater;
-
-    // base Fresnel reflectance at normal incidence for air-water
-    const float F0 = ((etaAir - etaWater) / (etaAir + etaWater)) * ((etaAir - etaWater) / (etaAir + etaWater)); // ~0.02
 
     for (int i = 0; i < steps; ++i) {
         float sampleT = t + 0.5f * dt;
         float3 pos = worldNear + rayDir * sampleT;
 
-        // sample kernel sum
+        // sample kernel sum (particles or procedural)
         float kernelSum = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos, supportRadius);
 
-        // convert to physical density
+        // convert to physical density and compare relative to rest density
         float physicalDensity = kernelSum * cudaParams.particleMass;
         float refDensity = cudaParams.restDensity;
         float densityRel = (refDensity > 0.0f) ? (physicalDensity / refDensity) : 0.0f;
 
-        float3 sampleCol = make_float3(0.0f, 0.0f, 0.0f);
-        float opacity = 0.0f;
-
         if (densityRel >= waterThresholdRel) {
-            // compute density gradient to estimate normal (central differences)
-            float eps = fmaxf(supportRadius * 0.25f, 0.01f);
-            float dpx = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, make_float3(pos.x + eps, pos.y, pos.z), supportRadius);
-            float dmx = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, make_float3(pos.x - eps, pos.y, pos.z), supportRadius);
-            float dpy = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, make_float3(pos.x, pos.y + eps, pos.z), supportRadius);
-            float dmy = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, make_float3(pos.x, pos.y - eps, pos.z), supportRadius);
-            float dpz = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, make_float3(pos.x, pos.y, pos.z + eps), supportRadius);
-            float dmz = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, make_float3(pos.x, pos.y, pos.z - eps), supportRadius);
+            // transparent blue sample
+            float3 sampleCol = make_float3(0.0f, 0.1f, 0.9f);
 
-            float3 grad = make_float3((dpx - dmx) * 0.5f / eps, (dpy - dmy) * 0.5f / eps, (dpz - dmz) * 0.5f / eps);
-            float3 n = grad;
-            float nlen = length(n);
-            if (nlen < 1e-6f) {
-                // fallback normal (pointing opposite view to create refractive distortion)
-                n = -rayDir;
-            } else {
-                n = n * (1.0f / nlen);
-            }
+            // opacity: simple mapping from how much above threshold (kept small so it's translucent)
+            float opacity = 0.02f;
 
-            // ensure normal points against incoming ray
-            if (dot(rayDir, n) > 0.0f) n = -n;
+            // front-to-back compositing
+            float oneMinusA = 1.0f - accumAlpha;
+            accumColor = accumColor + sampleCol * (opacity * oneMinusA);
+            accumAlpha += opacity * oneMinusA;
 
-            // compute refracted direction
-            float3 refr = refractVec(rayDir, n, etaRatio);
-            // fallback if total internal reflection (rare for air -> water): use reflection
-            bool tir = (refr.x == 0.0f && refr.y == 0.0f && refr.z == 0.0f);
-
-            float cosTheta = fmaxf(0.0f, dot(-rayDir, n));
-            float fresnel = fresnelSchlick(cosTheta, F0);
-
-            // approximate environment sampling using direction's y to pick a sky color gradient
-            float3 envDir = tir ? reflect(rayDir, n) : refr;
-            float envT = clamp(envDir.y * 0.5f + 0.5f, 0.0f, 1.0f);
-            // sky top (light) and bottom (darker blue)
-            float3 skyTop = make_float3(0.75f, 0.9f, 1.0f);
-            float3 skyBottom = make_float3(0.02f, 0.06f, 0.2f);
-            float3 envColor = skyTop * envT + skyBottom * (1.0f - envT);
-
-            // add a subtle cyan-blue tint to refraction based on density
-            float blueTintAmount = clamp((densityRel - waterThresholdRel) / (1.0f - waterThresholdRel), 0.0f, 1.0f);
-            float3 waterTint = make_float3(0.0f, 0.12f, 0.45f);
-            float3 refractedColor = envColor * (1.0f - 0.5f * blueTintAmount) + waterTint * (0.8f * blueTintAmount);
-
-            // combine reflection and refraction
-            float3 reflectedColor = make_float3(1.0f, 1.0f, 1.0f); // simple bright specular
-            sampleCol = refractedColor * (1.0f - fresnel) + reflectedColor * fresnel * 0.25f;
-
-            // apply simple absorption to make deeper / denser water darker/bluer
-            float absorption = expf(-3.0f * (densityRel - waterThresholdRel) * dt);
-            sampleCol *= absorption;
-
-            // opacity - water is fairly transparent; scale by how much above threshold
-            opacity = clamp((densityRel - waterThresholdRel) * 1.8f, 0.02f, 0.85f);
-        }
-        else {
-            // non-water region: light gray/blueish low-opacity fog
-            float fall = clamp(kernelSum * 0.8f, 0.0f, 1.0f);
-            sampleCol = make_float3(0.6f * fall, 0.65f * fall, 0.8f * fall);
-            opacity = 1.0f - expf(-fall * 1.0f * dt * 10.0f);
+            // continue tracing the ray (no early return) so deeper samples accumulate
+            if (accumAlpha >= 0.995f) break;
         }
 
-        float oneMinusA = 1.0f - accumAlpha;
-        accumColor = accumColor + sampleCol * (opacity * oneMinusA);
-        accumAlpha += opacity * oneMinusA;
-
-        if (accumAlpha >= 0.995f) break;
         t += dt;
     }
 
