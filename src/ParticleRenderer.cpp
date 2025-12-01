@@ -6,12 +6,16 @@
 #include <glm/gtc/type_ptr.hpp>
 #include <algorithm>
 #include <cmath>
+#include <corecrt_math_defines.h> 
 
 #include "ParticleRenderer.h"
 #include "particle_simulator.h"
 #include "fluid_renderer_kernel.h"
 #include "hashgrid_functions.h"
 
+// stb_image for HDR loading
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
 
 namespace {
     static GLuint compileShader(GLenum type, const char* src) {
@@ -93,7 +97,75 @@ namespace {
         v++;
         return v;
     }
-}
+
+    // Helper: convert equirectangular HDR (float RGB) to cubemap face texels.
+    // inData: float RGB array (h* w * 3)
+    // produces faceData (size*size*3 floats)
+    static void buildCubemapFaceFromEquirect(const float* inData, int inW, int inH, int faceSize, int faceIndex, float* outFace) {
+        // faceIndex: 0:+X,1:-X,2:+Y,3:-Y,4:+Z,5:-Z
+        const float invFace = 1.0f / (float)(faceSize);
+        for (int y = 0; y < faceSize; ++y) {
+            for (int x = 0; x < faceSize; ++x) {
+                // map to [-1,1]
+                float u = (2.0f * (x + 0.5f) / (float)faceSize) - 1.0f;
+                float v = (2.0f * (y + 0.5f) / (float)faceSize) - 1.0f;
+
+                // compute direction for this face (OpenGL convention)
+                glm::vec3 dir;
+                switch (faceIndex) {
+                case 0: dir = glm::vec3(1.0f, -v, -u); break; // +X
+                case 1: dir = glm::vec3(-1.0f, -v, u); break; // -X
+                case 2: dir = glm::vec3(u, 1.0f, v); break; // +Y
+                case 3: dir = glm::vec3(u, -1.0f, -v); break; // -Y
+                case 4: dir = glm::vec3(u, -v, 1.0f); break; // +Z
+                case 5: dir = glm::vec3(-u, -v, -1.0f); break; // -Z
+                default: dir = glm::vec3(0.0f, 0.0f, 1.0f); break;
+                }
+                dir = glm::normalize(dir);
+
+                // convert direction to equirectangular (lon, lat)
+                float theta = atan2f(dir.z, dir.x); // -pi..pi
+                float phi = asinf(dir.y); // -pi/2..pi/2
+
+                // map to [0..1]
+                float uf = (theta / (2.0f * M_PI)) + 0.5f;
+                float vf = 0.5f - (phi / M_PI);
+
+                // sample with bilinear filtering from input HDR
+                float fx = uf * (inW - 1);
+                float fy = vf * (inH - 1);
+                int x0 = static_cast<int>(floorf(fx));
+                int y0 = static_cast<int>(floorf(fy));
+                int x1 = x0 + 1;
+                int y1 = y0 + 1;
+                float sx = fx - (float)x0;
+                float sy = fy - (float)y0;
+                // clamp
+                x0 = std::max(0, std::min(inW - 1, x0));
+                x1 = std::max(0, std::min(inW - 1, x1));
+                y0 = std::max(0, std::min(inH - 1, y0));
+                y1 = std::max(0, std::min(inH - 1, y1));
+
+                const float* p00 = inData + (y0 * inW + x0) * 3;
+                const float* p10 = inData + (y0 * inW + x1) * 3;
+                const float* p01 = inData + (y1 * inW + x0) * 3;
+                const float* p11 = inData + (y1 * inW + x1) * 3;
+
+                for (int c = 0; c < 3; ++c) {
+                    float v00 = p00[c];
+                    float v10 = p10[c];
+                    float v01 = p01[c];
+                    float v11 = p11[c];
+                    float v0 = v00 * (1.0f - sx) + v10 * sx;
+                    float v1 = v01 * (1.0f - sx) + v11 * sx;
+                    float val = v0 * (1.0f - sy) + v1 * sy;
+                    outFace[(y * faceSize + x) * 3 + c] = val;
+                }
+            }
+        }
+    }
+
+} // namespace
 
 ParticleRenderer::ParticleRenderer(int numParticles)
     : numParticles_(numParticles)
@@ -207,6 +279,100 @@ bool ParticleRenderer::init() {
 		return false;
 	}
 
+    // --- load HDR equirectangular environment map and build cubemap faces ---
+    const std::string hdrPath = "../resources/blue_photo_studio_4k.hdr";
+    int hdrW = 0, hdrH = 0, hdrC = 0;
+    float* hdrData = stbi_loadf(hdrPath.c_str(), &hdrW, &hdrH, &hdrC, 3);
+    if (!hdrData) {
+        std::cerr << "Failed to load HDR image: " << hdrPath << " (stb_image)\n";
+        // continue without env map
+    } else {
+        // target cubemap resolution (power of two, reasonable). You can change faceSize as desired.
+        const int faceSize = 512;
+
+        // allocate temporary face buffer and GL cubemap
+        std::vector<float> faceBuf(faceSize * faceSize * 3);
+
+        glGenTextures(1, &cubeMapGL_);
+        glBindTexture(GL_TEXTURE_CUBE_MAP, cubeMapGL_);
+        for (int f = 0; f < 6; ++f) {
+            buildCubemapFaceFromEquirect(hdrData, hdrW, hdrH, faceSize, f, faceBuf.data());
+            // upload float RGB -> use GL_RGB32F
+            glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, GL_RGB32F, faceSize, faceSize, 0, GL_RGB, GL_FLOAT, faceBuf.data());
+        }
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+
+        // Create CUDA-side arrays + texture objects for each face and copy face data into them.
+        for (int f = 0; f < 6; ++f) {
+            // build face again (or reuse if you stored) - do it here to keep code simple
+            buildCubemapFaceFromEquirect(hdrData, hdrW, hdrH, faceSize, f, faceBuf.data());
+
+            // convert RGB to RGBA float for cuda (float4)
+            std::vector<float> faceRGBA(faceSize * faceSize * 4);
+            for (int i = 0; i < faceSize * faceSize; ++i) {
+                faceRGBA[4 * i + 0] = faceBuf[3 * i + 0];
+                faceRGBA[4 * i + 1] = faceBuf[3 * i + 1];
+                faceRGBA[4 * i + 2] = faceBuf[3 * i + 2];
+                faceRGBA[4 * i + 3] = 1.0f;
+            }
+
+            // allocate cudaArray (float4)
+            cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc<float4>();
+            cudaError_t err = cudaMallocArray(&envCudaArrays_[f], &channelDesc, faceSize, faceSize);
+            if (err != cudaSuccess) {
+                std::cerr << "cudaMallocArray failed for env face " << f << ": " << cudaGetErrorString(err) << "\n";
+                envCudaArrays_[f] = nullptr;
+                continue;
+            }
+
+            // copy host face to array
+            size_t pitch = faceSize * sizeof(float4);
+            err = cudaMemcpy2DToArray(envCudaArrays_[f], 0, 0, faceRGBA.data(), pitch, pitch, faceSize, cudaMemcpyHostToDevice);
+            if (err != cudaSuccess) {
+                std::cerr << "cudaMemcpy2DToArray failed for env face " << f << ": " << cudaGetErrorString(err) << "\n";
+                // free and continue
+                cudaFreeArray(envCudaArrays_[f]);
+                envCudaArrays_[f] = nullptr;
+                continue;
+            }
+
+            // create texture object for this array
+            cudaResourceDesc resDesc = {};
+            resDesc.resType = cudaResourceTypeArray;
+            resDesc.res.array.array = envCudaArrays_[f];
+
+            cudaTextureDesc texDesc = {};
+            texDesc.addressMode[0] = cudaAddressModeClamp;
+            texDesc.addressMode[1] = cudaAddressModeClamp;
+            texDesc.filterMode = cudaFilterModeLinear;
+            texDesc.readMode = cudaReadModeElementType;
+            texDesc.normalizedCoords = 1; // sample with u,v in [0,1]
+            texDesc.maxAnisotropy = 1;
+
+            cudaTextureObject_t texObj = 0;
+            err = cudaCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr);
+            if (err != cudaSuccess) {
+                std::cerr << "cudaCreateTextureObject failed for env face " << f << ": " << cudaGetErrorString(err) << "\n";
+                cudaFreeArray(envCudaArrays_[f]);
+                envCudaArrays_[f] = nullptr;
+                continue;
+            }
+
+            envCudaTexObjectsHost_[f] = texObj;
+        }
+
+        // copy the 6 texture object handles to device symbol (dev_envFaces)
+        setEnvMap(envCudaTexObjectsHost_, 6);
+
+        // free hdr memory
+        stbi_image_free(hdrData);
+    }
+
 	// Load textured-quad shaders
 	const std::string vertPath = "../shaders/particle.vert";
 	const std::string fragPath = "../shaders/particle.frag";
@@ -271,6 +437,26 @@ void ParticleRenderer::cleanup() {
         glDeleteTextures(1, &tex_);
         tex_ = 0;
     }
+
+    // destroy CUDA texture objects and free arrays for env map
+    for (int f = 0; f < 6; ++f) {
+        if (envCudaTexObjectsHost_[f]) {
+            cudaDestroyTextureObject(envCudaTexObjectsHost_[f]);
+            envCudaTexObjectsHost_[f] = 0;
+        }
+        if (envCudaArrays_[f]) {
+            cudaFreeArray(envCudaArrays_[f]);
+            envCudaArrays_[f] = nullptr;
+        }
+    }
+    // clear device-side handles
+    setEnvMap(nullptr, 0);
+
+    if (cubeMapGL_) {
+        glDeleteTextures(1, &cubeMapGL_);
+        cubeMapGL_ = 0;
+    }
+
     if (vbo_) {
         glDeleteBuffers(1, &vbo_);
         vbo_ = 0;

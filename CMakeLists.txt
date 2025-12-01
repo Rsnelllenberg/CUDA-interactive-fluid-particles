@@ -14,6 +14,8 @@ find_package(GLEW REQUIRED)
 
 find_package(CUDAToolkit REQUIRED)
 
+find_package(Stb REQUIRED)
+
 # Fetch ImGui (core + backends)
 include(FetchContent)
 FetchContent_Declare(
@@ -98,6 +100,7 @@ target_include_directories(CudaParticles PRIVATE
     ${GLM_INCLUDE_DIRS}
     ${OPENGL_INCLUDE_DIR}
     ${CUDAToolkit_INCLUDE_DIRS}
+    ${Stb_INCLUDE_DIR}
     include
 )
 

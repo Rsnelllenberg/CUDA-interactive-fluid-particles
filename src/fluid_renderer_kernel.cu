@@ -6,11 +6,15 @@
 #include "NVIDIA_classes/helper_math.h"
 
 #include "helper_functions.cuh"
+#include <texture_types.h>
 
 // small POD mat4 to pass as kernel parameter (copied by value)
 struct Mat4 {
     float m[16];
 };
+
+// Device-global texture objects for environment map faces (set from host once)
+__device__ cudaTextureObject_t dev_envFaces[6] = { 0,0,0,0,0,0 };
 
 // device-side smoothstep
 __device__ inline float smoothstep_dev(float edge0, float edge1, float x) {
@@ -28,6 +32,89 @@ __device__ inline float4 mulMat4Vec4(const Mat4& M, float4 v) {
     r.z = M.m[2] * v.x + M.m[6] * v.y + M.m[10] * v.z + M.m[14] * v.w;
     r.w = M.m[3] * v.x + M.m[7] * v.y + M.m[11] * v.z + M.m[15] * v.w;
     return r;
+}
+
+// --- Cubemap sampling helpers (device) ---
+// Map 3D direction to cube-face index and (u,v) in [0,1] for that face.
+// Face order used here matches OpenGL order: +X, -X, +Y, -Y, +Z, -Z
+__device__ inline int faceAndUVFromDir(const float3 d, float& u, float& v) {
+    float absX = fabsf(d.x);
+    float absY = fabsf(d.y);
+    float absZ = fabsf(d.z);
+
+    int face = 0;
+    float sc, tc; // intermediate coords in [-1,1]
+
+    if (absX >= absY && absX >= absZ) {
+        // major axis X
+        if (d.x > 0.0f) {
+            // +X
+            face = 0;
+            sc = -d.z / absX;
+            tc = -d.y / absX;
+        } else {
+            // -X
+            face = 1;
+            sc = d.z / absX;
+            tc = -d.y / absX;
+        }
+    } else if (absY >= absX && absY >= absZ) {
+        // major axis Y
+        if (d.y > 0.0f) {
+            // +Y
+            face = 2;
+            sc = d.x / absY;
+            tc = d.z / absY;
+        } else {
+            // -Y
+            face = 3;
+            sc = d.x / absY;
+            tc = -d.z / absY;
+        }
+    } else {
+        // major axis Z
+        if (d.z > 0.0f) {
+            // +Z
+            face = 4;
+            sc = d.x / absZ;
+            tc = -d.y / absZ;
+        } else {
+            // -Z
+            face = 5;
+            sc = -d.x / absZ;
+            tc = -d.y / absZ;
+        }
+    }
+
+    // convert from [-1,1] to [0,1]
+    u = 0.5f * (sc + 1.0f);
+    v = 0.5f * (tc + 1.0f);
+    return face;
+}
+
+// Sample environment map given a world-space direction. Returns linear RGB [0..1].
+__device__ inline float3 sampleEnvironmentMap(const float3 dir) {
+    // Normalize direction
+    float3 d = dir;
+    d.y = -d.y;
+    float len = sqrtf(d.x*d.x + d.y*d.y + d.z*d.z);
+    if (len < 1e-6f) return make_float3(0.0f, 0.0f, 0.0f);
+    d.x /= len; d.y /= len; d.z /= len;
+
+    float u, v;
+    int face = faceAndUVFromDir(d, u, v);
+
+    // Bound uv
+    u = fminf(fmaxf(u, 0.0f), 1.0f);
+    v = fminf(fmaxf(v, 0.0f), 1.0f);
+
+    // sample appropriate face texture object (float4)
+    cudaTextureObject_t tex = dev_envFaces[face];
+    if (tex == 0) return make_float3(1.0f, 0.0f, 0.0f);
+
+    // tex2D uses coordinates in [0,1] when normalizedCoords=1.0
+    float4 c = tex2D<float4>(tex, u, v);
+    return make_float3(c.x, c.y, c.z);
 }
 
 // ray-box intersection (AABB using provided extents)
@@ -105,7 +192,6 @@ __device__ float sampleDensityFromParticlesGrid(const float* d_sortedPos_xyz, co
     float mass = cudaParams.particleMass;
 
     float density = 0.0f;
-    float near_density = 0.0f;
 
     // Loop over neighbor cells (-1..1 in each axis)
     for (int z = -1; z <= 1; ++z) {
@@ -134,139 +220,6 @@ __device__ float sampleDensityFromParticlesGrid(const float* d_sortedPos_xyz, co
     return density;
 }
 
-__device__ float sampleDensityFromParticles_naive(const float* d_particles_xyz, int numParticles, float3 p, float supportRadius) {
-    if (!d_particles_xyz || numParticles <= 0) return 0.0f;
-    const float h = supportRadius;
-    const float h2 = h * h;
-    float density = 0.0f;
-    for (int i = 0; i < numParticles; ++i) {
-        float px = d_particles_xyz[3 * i + 0];
-        float py = d_particles_xyz[3 * i + 1];
-        float pz = d_particles_xyz[3 * i + 2];
-        float3 pp = make_float3(px, py, pz);
-        float3 diff = p - pp;
-        float r2 = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
-        if (r2 >= h2) continue;
-        // Use same poly6-style kernel as the simulator (unnormalized): (h^2 - r^2)^3
-        density += poly6_kernel_from_r2(r2, h);
-    }
-    return density;
-}
-
-// ---- Volume rendering kernel (samples density on-the-fly from particles if provided) ----
-__global__ void volumeKernelDebug(uchar4* buf, int w, int h, Mat4 invPV,
-    const float* d_particles_xyz, int numParticles, float supportRadius,
-    float3 bboxMin, float3 bboxMax,
-    const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells) {
-    int px = blockIdx.x * blockDim.x + threadIdx.x;
-    int py = blockIdx.y * blockDim.y + threadIdx.y;
-    if (px >= w || py >= h) return;
-    int idx = py * w + px;
-
-    // compute NDC coordinates (center of pixel)
-    float ndcX = ((px + 0.5f) / (float)w) * 2.0f - 1.0f;
-    float ndcY = 1.0f - ((py + 0.5f) / (float)h) * 2.0f;
-
-    // compute world-space positions for near and far plane
-    float4 clipNear = make_float4(ndcX, ndcY, -1.0f, 1.0f);
-    float4 clipFar = make_float4(ndcX, ndcY, 1.0f, 1.0f);
-
-    float4 worldNear4 = mulMat4Vec4(invPV, clipNear);
-    float4 worldFar4 = mulMat4Vec4(invPV, clipFar);
-    if (fabsf(worldNear4.w) < 1e-6f || fabsf(worldFar4.w) < 1e-6f) {
-        buf[idx] = make_uchar4(0, 0, 0, 255);
-        return;
-    }
-    float invWn = 1.0f / worldNear4.w;
-    float invWf = 1.0f / worldFar4.w;
-    float4 wn = worldNear4 * invWn;
-    float4 wf = worldFar4 * invWf;
-    float3 worldNear = make_float3(wn.x, wn.y, wn.z);
-    float3 worldFar = make_float3(wf.x, wf.y, wf.z);
-
-    float3 rayDir = worldFar - worldNear;
-    float rayLen = length(rayDir);
-    if (rayLen < 1e-6f) {
-        buf[idx] = make_uchar4(0, 0, 0, 255);
-        return;
-    }
-    rayDir = rayDir * (1.0f / rayLen);
-
-    // intersect with provided bbox
-    float tnear, tfar;
-    if (!rayBoxIntersect(worldNear, rayDir, bboxMin, bboxMax, 0.0f, 1e20f, tnear, tfar)) {
-        buf[idx] = make_uchar4(0, 0, 0, 255);
-        return;
-    }
-
-    
-	float dt = cudaParams.particleRadius * 0.2f; // step size
-    const int steps = (tfar - tnear) / dt;
-    float alpha = 2.0f / steps;
-    float t = tnear;
-
-    float3 accumColor = make_float3(0.0f, 0.0f, 0.0f);
-    float accumAlpha = 0.0f;
-
-    for (int i = 0; i < steps; ++i) {
-        float sampleT = t + 0.5f * dt;
-        float3 pos = worldNear + rayDir * sampleT;
-
-        // sample density: if grid-sorted particle data is available use grid sampler; else naive particle list; else procedural
-        // Note: sampleDensityFromParticles* returns kernel-weight-sum (unitless).
-        float kernelSum = 0.0f; // raw kernel sum
-        if (d_sortedPos_xyz && d_cellStart && d_cellEnd && numCells > 0) {
-            kernelSum = sampleDensityFromParticlesGrid(d_sortedPos_xyz, d_cellStart, d_cellEnd, numParticles, pos, supportRadius);
-        }
-        else if (d_particles_xyz && numParticles > 0) {
-            kernelSum = sampleDensityFromParticles_naive(d_particles_xyz, numParticles, pos, supportRadius);
-        }
-        else {
-            // procedural returns [0..1] scalar; treat it like kernelSum in [0..1]
-            kernelSum = sampleDensityProcedural(pos);
-        }
-
-        // physical density (same units as simulator's rest density): kernelSum * particleMass
-        float physicalDensity = kernelSum * cudaParams.particleMass;
-        float refDensity = cudaParams.restDensity;
-
-        // Choose color: white when close to rest density, blue if below, red if above.
-        // Use a small relative tolerance around restDensity to consider "close".
-        const float tolRel = 0.05f; // 5% tolerance
-        float relDiff = (refDensity > 0.0f) ? fabsf(physicalDensity - refDensity) / refDensity : 0.0f;
-
-        float3 sampleCol;
-        if (relDiff <= tolRel) {
-            // within tolerance -> white
-            sampleCol = make_float3(1.0f, 1.0f, 1.0f);
-        }
-        else if (physicalDensity < refDensity) {
-            // below reference -> blue channel scaled by closeness (0..1)
-            float blueIntensity = (refDensity > 0.0f) ? clamp(physicalDensity / refDensity, 0.0f, 1.0f) : 0.0f;
-            sampleCol = make_float3(0.0f, 0.0f, blueIntensity);
-        } else {
-            // above reference -> red channel scaled by how much above reference (0..1)
-            float redIntensity = (refDensity > 0.0f) ? clamp((physicalDensity - refDensity) / refDensity, 0.0f, 1.0f) : 1.0f;
-            sampleCol = make_float3(redIntensity, 0.0f, 0.0f);
-        }
-
-        // heuristic normalization for opacity (preserve previous visual opacity behavior)
-        float oneMinusA = 1.0f - accumAlpha;
-        accumColor = accumColor + sampleCol * (alpha * oneMinusA);
-        accumAlpha += alpha * oneMinusA;
-
-        if (accumAlpha >= 0.995f) break;
-        t += dt;
-    }
-
-    float3 out = accumColor;
-    unsigned char r = (unsigned char)(clamp(out.x, 0.0f, 1.0f) * 255.0f);
-    unsigned char g = (unsigned char)(clamp(out.y, 0.0f, 1.0f) * 255.0f);
-    unsigned char b = (unsigned char)(clamp(out.z, 0.0f, 1.0f) * 255.0f);
-    unsigned char a = (unsigned char)(255.0f);
-    buf[idx] = make_uchar4(r, g, b, a);
-}
-
 // ---- Water-like volume kernel and helper device functions ----
 
 // refract helper (GLSL-like) - I is incident direction, N is normal, eta is ratio (eta = n1/n2)
@@ -286,9 +239,6 @@ __device__ inline float fresnelSchlick(float cosTheta, float F0) {
 __device__ float sampleDensityAny(const float* d_particles_xyz, int numParticles, const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells, float3 pos, float supportRadius) {
     if (d_sortedPos_xyz && d_cellStart && d_cellEnd && numCells > 0) {
         return sampleDensityFromParticlesGrid(d_sortedPos_xyz, d_cellStart, d_cellEnd, numParticles, pos, supportRadius);
-    }
-    else if (d_particles_xyz && numParticles > 0) {
-        return sampleDensityFromParticles_naive(d_particles_xyz, numParticles, pos, supportRadius);
     }
     else {
         return sampleDensityProcedural(pos);
@@ -316,7 +266,12 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
     float4 worldNear4 = mulMat4Vec4(invPV, clipNear);
     float4 worldFar4 = mulMat4Vec4(invPV, clipFar);
     if (fabsf(worldNear4.w) < 1e-6f || fabsf(worldFar4.w) < 1e-6f) {
-        buf[idx] = make_uchar4(0, 0, 0, 255);
+        float3 dir = make_float3(clipFar.x, clipFar.y, clipFar.z);
+        float3 envCol = sampleEnvironmentMap(dir);
+        unsigned char r = (unsigned char)(clamp(envCol.x, 0.0f, 1.0f) * 255.0f);
+        unsigned char g = (unsigned char)(clamp(envCol.y, 0.0f, 1.0f) * 255.0f);
+        unsigned char b = (unsigned char)(clamp(envCol.z, 0.0f, 1.0f) * 255.0f);
+        buf[idx] = make_uchar4(r, g, b, 255);
         return;
     }
     float invWn = 1.0f / worldNear4.w;
@@ -329,7 +284,11 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
     float3 rayDir = worldFar - worldNear;
     float rayLen = length(rayDir);
     if (rayLen < 1e-6f) {
-        buf[idx] = make_uchar4(0, 0, 0, 255);
+        float3 envCol = sampleEnvironmentMap(rayDir);
+        unsigned char r = (unsigned char)(clamp(envCol.x, 0.0f, 1.0f) * 255.0f);
+        unsigned char g = (unsigned char)(clamp(envCol.y, 0.0f, 1.0f) * 255.0f);
+        unsigned char b = (unsigned char)(clamp(envCol.z, 0.0f, 1.0f) * 255.0f);
+        buf[idx] = make_uchar4(r, g, b, 255);
         return;
     }
     rayDir = rayDir * (1.0f / rayLen);
@@ -337,7 +296,11 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
     // intersect with provided bbox
     float tnear, tfar;
     if (!rayBoxIntersect(worldNear, rayDir, bboxMin, bboxMax, 0.0f, 1e20f, tnear, tfar)) {
-        buf[idx] = make_uchar4(0, 0, 0, 255);
+        float3 envCol = sampleEnvironmentMap(rayDir);
+        unsigned char r = (unsigned char)(clamp(envCol.x, 0.0f, 1.0f) * 255.0f);
+        unsigned char g = (unsigned char)(clamp(envCol.y, 0.0f, 1.0f) * 255.0f);
+        unsigned char b = (unsigned char)(clamp(envCol.z, 0.0f, 1.0f) * 255.0f);
+        buf[idx] = make_uchar4(r, g, b, 255);
         return;
     }
 
@@ -383,69 +346,63 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
         t += dt;
     }
 
-    float3 out = accumColor;
-    unsigned char r = (unsigned char)(clamp(out.x, 0.0f, 1.0f) * 255.0f);
-    unsigned char g = (unsigned char)(clamp(out.y, 0.0f, 1.0f) * 255.0f);
-    unsigned char b = (unsigned char)(clamp(out.z, 0.0f, 1.0f) * 255.0f);
-    unsigned char a = (unsigned char)(255.0f);
-    buf[idx] = make_uchar4(r, g, b, a);
+    // composite accumulated volume color over environment map background
+    // If the ray exits the volume (or the volume is partially transparent), sample the environment along the ray
+    float3 envCol = sampleEnvironmentMap(rayDir);
+    float oneMinusAccum = 1.0f - accumAlpha;
+    float3 finalCol = accumColor + envCol * oneMinusAccum;
+
+    unsigned char rr = (unsigned char)(clamp(finalCol.x, 0.0f, 1.0f) * 255.0f);
+    unsigned char gg = (unsigned char)(clamp(finalCol.y, 0.0f, 1.0f) * 255.0f);
+    unsigned char bb = (unsigned char)(clamp(finalCol.z, 0.0f, 1.0f) * 255.0f);
+    unsigned char aa = (unsigned char)(255.0f);
+    buf[idx] = make_uchar4(rr, gg, bb, aa);
 }
 
-// Host entry called from the GL side. 'devPtr' is a device pointer (mapped PBO).
-// Now accepts optional sorted grid arrays so sampling is accelerated by the hash grid.
-//extern "C" void launchVolumeFromPBO(void* devPtr, int width, int height, const float* invPVMatrix,
-//    const float* d_particles_xyz, int numParticles, float supportRadius,
-//    float3 bboxMin, float3 bboxMax,
-//    const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells) {
-//    if (!devPtr || width <= 0 || height <= 0 || !invPVMatrix) return;
-//
-//    Mat4 invPV;
-//    memcpy(invPV.m, invPVMatrix, sizeof(invPV.m));
-//
-//    uchar4* d_buf = reinterpret_cast<uchar4*>(devPtr);
-//
-//    // launch 2D kernel over pixels: block (16x16) is a good default for image work
-//    dim3 block(16, 16);
-//    dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
-//
-//    volumeKernelDebug << <grid, block >> > (d_buf, width, height, invPV, d_particles_xyz, numParticles, supportRadius, bboxMin, bboxMax, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells);
-//
-//    cudaError_t err = cudaGetLastError();
-//    if (err != cudaSuccess) {
-//        fprintf(stderr, "volumeKernel launch error: %s\n", cudaGetErrorString(err));
-//    }
-//
-//    err = cudaDeviceSynchronize();
-//    if (err != cudaSuccess) {
-//        fprintf(stderr, "cudaDeviceSynchronize error: %s\n", cudaGetErrorString(err));
-//    }
-//}
+extern "C" {
 
-// New host entry to launch the water-like volume kernel
-extern "C" void launchVolumeFromPBO(void* devPtr, int width, int height, const float* invPVMatrix,
-    const float* d_particles_xyz, int numParticles, float supportRadius,
-    float3 bboxMin, float3 bboxMax,
-    const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells) {
-    if (!devPtr || width <= 0 || height <= 0 || !invPVMatrix) return;
+    void launchVolumeFromPBO(void* devPtr, int width, int height, const float* invPVMatrix,
+        const float* d_particles_xyz, int numParticles, float supportRadius,
+        float3 bboxMin, float3 bboxMax,
+        const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells) {
+        if (!devPtr || width <= 0 || height <= 0 || !invPVMatrix) return;
 
-    Mat4 invPV;
-    memcpy(invPV.m, invPVMatrix, sizeof(invPV.m));
+        Mat4 invPV;
+        memcpy(invPV.m, invPVMatrix, sizeof(invPV.m));
 
-    uchar4* d_buf = reinterpret_cast<uchar4*>(devPtr);
+        uchar4* d_buf = reinterpret_cast<uchar4*>(devPtr);
 
-    // launch 2D kernel over pixels: block (16x16) is a good default for image work
-    dim3 block(16, 16);
-    dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
+        // launch 2D kernel over pixels: block (16x16) is a good default for image work
+        dim3 block(16, 16);
+        dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
 
-    volumeKernelWater << <grid, block >> > (d_buf, width, height, invPV, d_particles_xyz, numParticles, supportRadius, bboxMin, bboxMax, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells);
+        volumeKernelWater << <grid, block >> > (d_buf, width, height, invPV, d_particles_xyz, numParticles, supportRadius, bboxMin, bboxMax, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells);
 
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        fprintf(stderr, "volumeKernelWater launch error: %s\n", cudaGetErrorString(err));
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            fprintf(stderr, "volumeKernelWater launch error: %s\n", cudaGetErrorString(err));
+        }
+
+        err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) {
+            fprintf(stderr, "cudaDeviceSynchronize error: %s\n", cudaGetErrorString(err));
+        }
     }
 
-    err = cudaDeviceSynchronize();
-    if (err != cudaSuccess) {
-        fprintf(stderr, "cudaDeviceSynchronize error: %s\n", cudaGetErrorString(err));
+    void setEnvMap(const cudaTextureObject_t* texObjects, int count)
+    {
+        // Prepare host-side temporary array of 6 handles
+        cudaTextureObject_t tmp[6] = { 0,0,0,0,0,0 };
+        if (texObjects && count > 0) {
+            int n = (count < 6) ? count : 6;
+            for (int i = 0; i < n; ++i) tmp[i] = texObjects[i];
+        }
+        // Copy to device symbol 'dev_envFaces' (device-global array of 6 texture objects)
+        cudaError_t err = cudaMemcpyToSymbol(dev_envFaces, tmp, sizeof(tmp));
+        if (err != cudaSuccess) {
+            fprintf(stderr, "setEnvMap: cudaMemcpyToSymbol(dev_envFaces) failed: %s\n", cudaGetErrorString(err));
+        }
     }
+
 }
+

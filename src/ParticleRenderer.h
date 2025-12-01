@@ -63,9 +63,12 @@ private:
     GLuint pbo_{0};
     cudaGraphicsResource* cudaPboResource_{nullptr};
 
-    // OpenGL cubemap used as environment map (registered with CUDA)
+    // OpenGL cubemap used as environment map (created & filled in init)
     GLuint cubeMapGL_{0};
-    cudaGraphicsResource* cudaEnvResource_{nullptr};
+
+    // CUDA-side resources for environment map faces (one cudaArray + texture per face)
+    cudaArray_t envCudaArrays_[6] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    cudaTextureObject_t envCudaTexObjectsHost_[6] = { 0,0,0,0,0,0 };
 
     // shader program for textured quad
     GLuint shaderProgram_{0};
