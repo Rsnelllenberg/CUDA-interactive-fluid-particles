@@ -1,6 +1,7 @@
 #pragma once
 #include <cuda_runtime.h>
 #include "simulation_params.h"
+#include "preCalculatedRayValues.h"
 #include "NVIDIA_classes/helper_math.h"
 
 #ifdef __CUDACC__

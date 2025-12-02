@@ -59,6 +59,7 @@ add_executable(CudaParticles
     src/ParticleRenderer.h
     src/particle_simulator.h
     src/simulation_params.h
+    src/preCalculatedRayValues.h
     src/hashgrid_functions.h
    
 

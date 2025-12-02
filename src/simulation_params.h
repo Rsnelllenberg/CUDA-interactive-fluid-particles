@@ -7,6 +7,8 @@ typedef unsigned int uint;
 // simulation parameters
 struct SimParams
 {
+	float  rayStepSize;
+
     float  particleRadius;
 	float  cellSize; // tries to get 2.0 * particleRadius, but rounded to power of two
     uint3  gridSize;
@@ -17,11 +19,16 @@ struct SimParams
     uint numParticles;
     uint maxParticlesPerCell;
 
+    uint8_t refractionIndexAir;
+    float gravity; // We only consider gravity in the y-axis for now
+
+	// fluid parameters
     float particleMass;
     float restDensity;
     float bulk_modulus;
     float viscosity;
-    float gravity; // We only consider gravity in the y-axis for now
+
+	uint8_t refractionIndexFluid;
 
 };
 

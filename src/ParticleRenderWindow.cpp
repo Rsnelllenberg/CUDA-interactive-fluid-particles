@@ -178,6 +178,10 @@ bool ParticleRenderWindow::init() {
 	uiSimParams_.viscosity = ui_viscosity_;
 	uiSimParams_.bulk_modulus = ui_bulkModulus_;
 
+    // push initial ray step size into SimParams and renderer
+    uiSimParams_.rayStepSize = ui_rayStepSize_;
+    renderer_.setRayStepSize(ui_rayStepSize_);
+
 	// push initial fluid params into renderer
 	renderer_.setRestDenstity(ui_restDensity_);
 	renderer_.setParticleMass(ui_particleMass_);
@@ -248,12 +252,19 @@ void ParticleRenderWindow::drawUI() {
 
     ImGui::Separator();
     ImGui::Text("SPH / Simulation");
+    // Drag handles for support radius; update renderer when changed
     if (ImGui::InputFloat("Support radius", &ui_particleRadius_, 0.01f, 0.1f, "%.4f")) {
         if (ui_particleRadius_ < 1e-5f) ui_particleRadius_ = 1e-5f;
         renderer_.setParticleRadius(ui_particleRadius_);
     }
     if (ImGui::InputFloat("Gravity", &ui_gravity_, 0.1f, 1.0f, "%.3f")) {
         renderer_.setGravity(ui_gravity_);
+    }
+
+    // Ray step size control (volume renderer sampling)
+    if (ImGui::DragFloat("Ray step size", &ui_rayStepSize_, 0.01f, 0.001f, 10.0f, "%.4f")) {
+        if (ui_rayStepSize_ < 1e-6f) ui_rayStepSize_ = 1e-6f;
+        renderer_.setRayStepSize(ui_rayStepSize_);
     }
 
     // Fluid parameters (exposed to UI)

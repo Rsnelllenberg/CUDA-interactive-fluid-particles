@@ -3,10 +3,17 @@
 #include <cstdio>
 #include <cmath>
 #include <cstring>
+
+
 #include "NVIDIA_classes/helper_math.h"
+#include "NVIDIA_classes/helper_cuda.h"
+#include "NVIDIA_classes/helper_string.h"
+#include "NVIDIA_classes/helper_timer.h"  
 
 #include "helper_functions.cuh"
 #include <texture_types.h>
+
+__constant__ PreCalculatedRayValues cudaPreCalculatedRayValues;
 
 // small POD mat4 to pass as kernel parameter (copied by value)
 struct Mat4 {
@@ -256,8 +263,8 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
     int idx = py * w + px;
 
     // compute NDC coordinates (center of pixel)
-    float ndcX = ((px + 0.5f) / (float)w) * 2.0f - 1.0f;
-    float ndcY = 1.0f - ((py + 0.5f) / (float)h) * 2.0f;
+    float ndcX = ((px + cudaPreCalculatedRayValues.halfPixel) * cudaPreCalculatedRayValues.invWidthTimes2) - 1.0f;
+    float ndcY = 1.0f - ((py + cudaPreCalculatedRayValues.halfPixel) * cudaPreCalculatedRayValues.invHeightTimes2);
 
     // compute world-space positions for near and far plane
     float4 clipNear = make_float4(ndcX, ndcY, -1.0f, 1.0f);
@@ -291,7 +298,7 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
         buf[idx] = make_uchar4(r, g, b, 255);
         return;
     }
-    rayDir = rayDir * (1.0f / rayLen);
+    rayDir = normalize(rayDir);
 
     // intersect with provided bbox
     float tnear, tfar;
@@ -305,12 +312,13 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
     }
 
     // step size (kept simple)
-    float dt = cudaParams.particleRadius * 0.35f;
-    int steps = max(1, (int)((tfar - tnear) / dt));
+    float dt = cudaParams.rayStepSize;
+    float invDt = cudaPreCalculatedRayValues.invRayStep;
+    int steps = max(1, (int)((tfar - tnear) * invDt));
     float t = tnear;
 
     // simple threshold: if density (relative to restDensity) is >= this -> semi-transparent blue contribution
-    const float waterThresholdRel = 1.1f;
+    const float waterThresholdRel = cudaParams.restDensity * 0.7f;
 
     float3 accumColor = make_float3(0.0f, 0.0f, 0.0f);
     float accumAlpha = 0.0f;
@@ -328,18 +336,60 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
         float densityRel = (refDensity > 0.0f) ? (physicalDensity / refDensity) : 0.0f;
 
         if (densityRel >= waterThresholdRel) {
-            // transparent blue sample
-            float3 sampleCol = make_float3(0.0f, 0.1f, 0.9f);
+            // compute a local normal from density gradient (central differences)
+            float eps = fmaxf(1e-3f, supportRadius * 0.5f);
+            float dx = (sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos + make_float3(eps, 0, 0), supportRadius)
+                      - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos - make_float3(eps, 0, 0), supportRadius)) * (0.5f / eps);
+            float dy = (sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos + make_float3(0, eps, 0), supportRadius)
+                      - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos - make_float3(0, eps, 0), supportRadius)) * (0.5f / eps);
+            float dz = (sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos + make_float3(0, 0, eps), supportRadius)
+                      - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos - make_float3(0, 0, eps), supportRadius)) * (0.5f / eps);
+
+            float3 grad = make_float3(dx, dy, dz);
+            float glen = length(grad);
+            // Normal should point from fluid -> air (surface normal outwards). density gradient points towards increasing density (into fluid),
+            // so we take -grad to get outward normal.
+            float3 N = (glen > 1e-6f) ? normalize(-grad) : make_float3(0.0f, 1.0f, 0.0f);
+
+            // material indices
+            float nAir = (float)cudaParams.refractionIndexAir;
+            float nFluid = (float)cudaParams.refractionIndexFluid;
+            // eta = n1 / n2  (incident medium / transmitted medium)
+            float eta = nAir / nFluid;
+
+            // compute refracted direction (if TIR occurs refractVec returns zero)
+            float3 refrDir = refractVec(rayDir, N, eta);
+            bool tir = (fabsf(refrDir.x) < 1e-6f && fabsf(refrDir.y) < 1e-6f && fabsf(refrDir.z) < 1e-6f);
+
+            // reflection direction
+            float3 reflDir = reflect(rayDir, N);
+
+            // Fresnel: compute F0 for dielectric and use Schlick
+            float F0 = powf((nAir - nFluid) / (nAir + nFluid), 2.0f);
+            float cosTheta = clamp(dot(-rayDir, N), 0.0f, 1.0f);
+            float fresnel = fresnelSchlick(cosTheta, F0);
+
+            // sample environment for transmitted and reflected rays
+            float3 envTrans = make_float3(0.0f, 0.0f, 0.0f);
+            if (!tir) envTrans = sampleEnvironmentMap(refrDir);
+            // when TIR occurs, treat envTrans as black and use reflected env
+            float3 envRefl = sampleEnvironmentMap(reflDir);
+
+            // combine according to fresnel (fresnel gives reflection weight)
+            float3 envCombined = envRefl * fresnel + envTrans * (1.0f - fresnel);
+
+            // tint the transmitted color slightly towards water color to give the blue look
+            const float3 waterTint = make_float3(0.0f, 0.1f, 0.9f);
+            float3 sampleCol = lerp(waterTint * 0.9f + envCombined * 0.1f, envCombined, 0.35f);
 
             // opacity: simple mapping from how much above threshold (kept small so it's translucent)
-            float opacity = 0.02f;
+            float opacity = 0.05f;
 
             // front-to-back compositing
             float oneMinusA = 1.0f - accumAlpha;
             accumColor = accumColor + sampleCol * (opacity * oneMinusA);
             accumAlpha += opacity * oneMinusA;
 
-            // continue tracing the ray (no early return) so deeper samples accumulate
             if (accumAlpha >= 0.995f) break;
         }
 
@@ -360,6 +410,12 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
 }
 
 extern "C" {
+
+    // copy m_params into device constant memory
+	void setPrecomputedParams(PreCalculatedRayValues* preCalculatedRayValues) {
+        checkCudaErrors(cudaMemcpyToSymbol(cudaPreCalculatedRayValues, preCalculatedRayValues, sizeof(PreCalculatedRayValues)));
+	}
+
 
     void launchVolumeFromPBO(void* devPtr, int width, int height, const float* invPVMatrix,
         const float* d_particles_xyz, int numParticles, float supportRadius,

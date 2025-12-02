@@ -1,8 +1,12 @@
 #pragma once
 #include <cuda_runtime.h>
 #include "NVIDIA_classes/helper_math.h"
+#include "preCalculatedRayValues.h"
 
 extern "C" {
+    // set precomputed per-frame/device constants used by the CUDA kernel
+    void setPrecomputedParams(PreCalculatedRayValues* preCalculatedRayValues);
+
     void launchVolumeFromPBO(void* devPtr, int width, int height, const float* invPVMatrix,
         const float* d_particles_xyz, int numParticles, float supportRadius,
         float3 bboxMin, float3 bboxMax,

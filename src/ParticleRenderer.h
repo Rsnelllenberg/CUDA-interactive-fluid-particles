@@ -6,6 +6,7 @@
 #include <glm/glm.hpp>
 #include <vector>
 #include "simulation_params.h"
+#include "preCalculatedRayValues.h"
 
 // forward
 struct GLFWwindow;
@@ -25,6 +26,7 @@ public:
 	void setParticleMass(float particleMass);
 	void setViscosity(float v);
 	void setBulkModulus(float k);
+    void setRayStepSize(float s);
 
 	// Set projection * view matrix (call every frame if the camera moves)
 	void setPV(const glm::mat4& pv);
@@ -57,7 +59,7 @@ private:
     // GL texture that is shown on-screen (updated from PBO)
     GLuint tex_{0};
     int texW_{1024};
-    int texH_{1024};
+    int texH_{720};
 
     // Pixel Buffer Object that CUDA writes into
     GLuint pbo_{0};
@@ -89,6 +91,7 @@ private:
 
     // New: SimParams and grid / sorting buffers
     SimParams m_params{};
+	PreCalculatedRayValues m_precalculated_ray_values{};
     unsigned int* m_dGridParticleHash_{nullptr};  // grid hash value for each particle
     unsigned int* m_dGridParticleIndex_{nullptr}; // particle index for each particle
     unsigned int* m_dCellStart_{nullptr};         // index of start of each cell in sorted list

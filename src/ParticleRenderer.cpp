@@ -209,8 +209,19 @@ ParticleRenderer::ParticleRenderer(int numParticles)
     // gravity is a single float (Y-axis magnitude)
     m_params.gravity = 9.81f;
 
+	m_params.refractionIndexAir = 1;
+	m_params.refractionIndexFluid = 1.33;
+
     // push initial params to device constant memory
     setSimParams(&m_params);
+
+	m_precalculated_ray_values.invWidth = 1.0f / float(texW_);
+	m_precalculated_ray_values.invHeight = 1.0f / float(texH_);
+	m_precalculated_ray_values.invWidthTimes2 = 2.0f * m_precalculated_ray_values.invWidth;
+	m_precalculated_ray_values.invHeightTimes2 = 2.0f * m_precalculated_ray_values.invHeight;
+	m_precalculated_ray_values.halfPixel = 0.5f;
+	m_precalculated_ray_values.invRayStep = 1.0f / fmaxf(1e-6f, m_params.rayStepSize);
+	setPrecomputedParams(&m_precalculated_ray_values);
 }
 
 ParticleRenderer::~ParticleRenderer() {
@@ -535,6 +546,17 @@ void ParticleRenderer::setBulkModulus(float k)
 {
     m_params.bulk_modulus = k;
     setSimParams(&m_params);
+}
+
+void ParticleRenderer::setRayStepSize(float s)
+{
+    // ensure positive and reasonable
+    if (s <= 0.0f) s = 1e-6f;
+    m_params.rayStepSize = s;
+    setSimParams(&m_params);
+
+	m_precalculated_ray_values.invRayStep = 1.0f / fmaxf(1e-6f, m_params.rayStepSize);
+	setPrecomputedParams(&m_precalculated_ray_values);
 }
 
 void ParticleRenderer::setPV(const glm::mat4& pv) {

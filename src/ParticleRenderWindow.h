@@ -77,6 +77,9 @@ private:
     float ui_particleRadius_{ 0.5f };
     float ui_gravity_{ 9.81f };
 
+	// Add ray step size UI value (exposed to renderer / volume renderer sampling)
+    float ui_rayStepSize_{ 0.5f };
+
 	// fluid parameters
 	float ui_particleMass_{ 0.8 };
     float ui_restDensity_{ 2.0f };
