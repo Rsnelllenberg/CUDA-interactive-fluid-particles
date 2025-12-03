@@ -682,12 +682,12 @@ void ParticleRenderer::particleVolumeRenderer(float3 bboxMin, float3 bboxMax)
     // Ask CUDA to fill the mapped linear buffer (uchar4 per pixel) with volume rendering
     // Pass particle pointer and metadata (or nullptr to use procedural fallback).
     launchVolumeFromPBO(devPtr, texW_, texH_, invPVptr,
-        particlesPtr, numParts, particleRadius_,
+        particlesPtr, numParts,
         bboxMin, bboxMax,
         m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
 
   //  launchDebugDensityFromPBO(devPtr, texW_, texH_, invPVptr,
-  //      particlesPtr, numParts, particleRadius_,
+  //      particlesPtr, numParts,
   //      bboxMin, bboxMax,
 		//m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
 

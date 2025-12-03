@@ -289,7 +289,7 @@ __global__ void computeForcesD(float3* newVelOut, // pointer to original-order v
                     float sharedNearPressure = 0.5f * (near_pressure_i + near_pressure_j);
 
                     // direction from i to neighbour (matches reference)
-                    float3 dir = make_float3(offsetToNeighbour.x / r, offsetToNeighbour.y / r, offsetToNeighbour.z / r);
+                    float3 dir = offsetToNeighbour / r;
 
                     // kernel derivatives
                     float dW = density_derivative(r, h);

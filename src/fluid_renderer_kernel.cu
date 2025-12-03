@@ -189,7 +189,7 @@ __device__ float sampleDensityProcedural(float3 pos) {
 
 // ---------------- Grid-accelerated particle density sampler ----------------
 // sorted positions are interleaved float[3 * numParticles] (x,y,z)
-__device__ float sampleDensityFromParticlesGrid(const float* d_sortedPos_xyz, const unsigned int* cellStart, const unsigned int* cellEnd, int numParticles, float3 p, float supportRadius)
+__device__ float sampleDensityFromParticlesGrid(const float* d_sortedPos_xyz, const unsigned int* cellStart, const unsigned int* cellEnd, int numParticles, float3 p)
 {
     if (!d_sortedPos_xyz || !cellStart || !cellEnd || numParticles <= 0) return 0.0f;
 
@@ -228,9 +228,9 @@ __device__ float sampleDensityFromParticlesGrid(const float* d_sortedPos_xyz, co
 }
 
 // sample density at pos using available data (wrapper used for gradient calc)
-__device__ float sampleDensityAny(const float* d_particles_xyz, int numParticles, const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells, float3 pos, float supportRadius) {
+__device__ float sampleDensityAny(const float* d_particles_xyz, int numParticles, const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells, float3 pos) {
     if (d_sortedPos_xyz && d_cellStart && d_cellEnd && numCells > 0) {
-        return sampleDensityFromParticlesGrid(d_sortedPos_xyz, d_cellStart, d_cellEnd, numParticles, pos, supportRadius);
+        return sampleDensityFromParticlesGrid(d_sortedPos_xyz, d_cellStart, d_cellEnd, numParticles, pos);
     }
     else {
         return sampleDensityProcedural(pos);
@@ -266,8 +266,9 @@ __device__ inline void storeColorToBuf(uchar4* buf, int idx, const float3 color)
 __device__ float3 computeVolumeNormalAny(
     const float* d_particles_xyz, int numParticles,
     const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells,
-    float3 pos, float supportRadius)
+    float3 pos)
 {
+	float supportRadius = cudaParams.particleRadius;
     // central difference step - proportional to support radius but clamped to a small epsilon
     float eps = fmaxf(supportRadius * 0.25f, 0.005f);
 
@@ -279,12 +280,12 @@ __device__ float3 computeVolumeNormalAny(
     float3 ppz = make_float3(pos.x, pos.y, pos.z + eps);
     float3 pmz = make_float3(pos.x, pos.y, pos.z - eps);
 
-    float dx = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppx, supportRadius)
-             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmx, supportRadius);
-    float dy = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppy, supportRadius)
-             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmy, supportRadius);
-    float dz = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppz, supportRadius)
-             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmz, supportRadius);
+    float dx = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppx)
+             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmx);
+    float dy = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppy)
+             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmy);
+    float dz = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppz)
+             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmz);
 
     float3 grad = make_float3(dx, dy, dz) * (0.5f / eps);
 
@@ -299,8 +300,102 @@ __device__ float3 computeVolumeNormalAny(
     return n;
 }
 
+__device__ unsigned int classifyMaterialAndNormalAny(
+    const float* d_particles_xyz, int numParticles,
+    const float* d_sortedPos_xyz, const unsigned int* cellStart, const unsigned int* cellEnd, unsigned int numCells,
+    float3 pos, float3* outNormal)
+{
+    // use the same support as SPH code
+    const float h = cudaParams.particleRadius * 2.0f;
+    const float h2 = h * h;
+    const float mass = cudaParams.particleMass;
+
+    float densitySum = 0.0f;
+    float3 gradDensity = make_float3(0.0f, 0.0f, 0.0f);
+
+    // grid-accelerated neighbor search
+    if (d_sortedPos_xyz && cellStart && cellEnd && numCells > 0) {
+        int3 gridPos = calcGridPos(pos);
+
+        for (int z = -1; z <= 1; ++z) {
+            for (int y = -1; y <= 1; ++y) {
+                for (int x = -1; x <= 1; ++x) {
+                    int3 neighborCell = make_int3(gridPos.x + x, gridPos.y + y, gridPos.z + z);
+                    uint hash = calcGridHash(neighborCell);
+                    uint start = cellStart[hash];
+                    if (start == 0xffffffffu) continue;
+                    uint end = cellEnd[hash];
+                    for (uint j = start; j < end; ++j) {
+                        float px = d_sortedPos_xyz[3 * j + 0];
+                        float py = d_sortedPos_xyz[3 * j + 1];
+                        float pz = d_sortedPos_xyz[3 * j + 2];
+                        float3 pj = make_float3(px, py, pz);
+
+                        float3 rvec = pos - pj;                // vector from particle -> sample point
+                        float r2 = dot(rvec, rvec);
+                        if (r2 >= h2) continue;               // outside kernel support
+
+                        // density contribution (use r^2 kernel that avoids powf/sqrt)
+                        float w = poly6_kernel_from_r2(r2, h); // cheap polynomial in r2
+                        densitySum += mass * w;
+
+                        // grad contribution: gradW = (dW/dr) * (rvec / r)
+                        // compute dW/dr / r without sqrt: for poly6 derivative dW/dr = -6*r*(h^2 - r^2)^2
+                        // so (dW/dr) / r = -6*(h^2 - r^2)^2 (uses r2 only)
+                        float term = h2 - r2;
+                        float gradScalarOverR = -6.0f * term * term; // equals (dW/dr)/r
+                        // add contribution: mass * gradScalarOverR * rvec
+                        gradDensity.x += rvec.x * (mass * gradScalarOverR);
+                        gradDensity.y += rvec.y * (mass * gradScalarOverR);
+                        gradDensity.z += rvec.z * (mass * gradScalarOverR);
+                    }
+                }
+            }
+        }
+    }
+    // brute-force fallback
+    else if (d_particles_xyz && numParticles > 0) {
+        for (int j = 0; j < numParticles; ++j) {
+            float px = d_particles_xyz[3 * j + 0];
+            float py = d_particles_xyz[3 * j + 1];
+            float pz = d_particles_xyz[3 * j + 2];
+            float3 pj = make_float3(px, py, pz);
+
+            float3 rvec = pos - pj;
+            float r2 = dot(rvec, rvec);
+            if (r2 >= h2) continue;
+
+            float w = poly6_kernel_from_r2(r2, h);
+            densitySum += mass * w;
+
+            float term = h2 - r2;
+            float gradScalarOverR = -6.0f * term * term;
+            gradDensity.x += rvec.x * (mass * gradScalarOverR);
+            gradDensity.y += rvec.y * (mass * gradScalarOverR);
+            gradDensity.z += rvec.z * (mass * gradScalarOverR);
+        }
+    }
+
+    // compute normal from density gradient (points out of high-density region), always write outNormal
+    float3 normal;
+    float gradLen2 = dot(gradDensity, gradDensity);
+    if (gradLen2 > 1e-12f) {
+        normal = normalize(-gradDensity); // keep same convention as computeVolumeNormalAny
+    } else {
+        normal = make_float3(0.0f, 1.0f, 0.0f);
+    }
+    *outNormal = normal;
+
+    // classify material by physical density vs restDensity
+    float physRef = cudaParams.restDensity;
+    const float thresholdFactor = 0.2f; // tune for thickness
+    unsigned int material = (physRef > 0.0f && densitySum > physRef * thresholdFactor) ? 1u : 0u;
+
+    return material;
+}
+
 __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
-    const float* d_particles_xyz, int numParticles, float supportRadius,
+    const float* d_particles_xyz, int numParticles,
     float3 bboxMin, float3 bboxMax,
     const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells) {
 
@@ -372,39 +467,24 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
     const float3 waterTint = make_float3(0.02f, 0.12f, 0.18f);
 
     for (int i = 0; i < steps; ++i) {
-
+		float3 normal = make_float3(0.0f, 1.0f, 0.0f);
         // sample kernel sum (particles or procedural)
-        float density = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos, supportRadius);
-        float physicalDensity = density * cudaParams.particleMass;
-        float refDensity = cudaParams.restDensity;
+        currentMaterial = classifyMaterialAndNormalAny(
+            d_particles_xyz, numParticles,
+            d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells,
+			pos, &normal);
 
-        if (physicalDensity >= waterThresholdRel) {
-            currentMaterial = 1; // inside water
-
-            // opacity: map density to opacity so denser regions are less transparent
-            float excess = physicalDensity - waterThresholdRel;
-            float denom = fmaxf(refDensity * 0.8f, 1e-6f);
-            float opacity = clamp(0.02f + 0.8f * (excess / denom), 0.02f, 0.85f);
-
-            // Beer-Lambert style tinting: transmitted light is tinted by waterTint scaled by density
-            float transmittance = expf(-0.5f * (physicalDensity / fmaxf(refDensity, 1e-6f)));
-            float3 localColor = waterTint * (1.0f - transmittance) + make_float3(transmittance, transmittance, transmittance) * 0.5f;
-
-            // front-to-back compositing
+		// case : inside water
+        if (currentMaterial == 1) {
+            float opacity = 0.01f;
             float oneMinusA = 1.0f - accumAlpha;
-            accumColor = accumColor + localColor * (opacity * oneMinusA);
+            accumColor = accumColor + waterTint * (opacity * oneMinusA);
             accumAlpha += opacity * oneMinusA;
 
             if (accumAlpha >= 0.995f) break;
         }
-        else {
-            currentMaterial = 0; // in air
-        }
 
         if (previousMaterial != currentMaterial) {
-            // material boundary crossed, LIGHT REFRACTION EFFECT
-            // compute surface normal at boundary
-            float3 normal = computeVolumeNormalAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos, supportRadius);
 
             // incident is current rayDir
             float cosTheta = clamp(dot(-rayDir, normal), 0.0f, 1.0f);
@@ -469,7 +549,7 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
 // - densities close to rest density -> white
 // - densities above rest density -> red
 __global__ void debugKernelDensity(uchar4* buf, int w, int h, Mat4 invPV,
-    const float* d_particles_xyz, int numParticles, float supportRadius,
+    const float* d_particles_xyz, int numParticles,
     float3 bboxMin, float3 bboxMax,
     const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells)
 {
@@ -528,7 +608,7 @@ __global__ void debugKernelDensity(uchar4* buf, int w, int h, Mat4 invPV,
         float3 pos = worldNear + rayDir * sampleT;
 
         // sample kernel sum (particles or procedural)
-        float kernelSum = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos, supportRadius);
+        float kernelSum = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos);
 
         // physical density
         float physicalDensity = kernelSum * cudaParams.particleMass;
@@ -576,7 +656,7 @@ extern "C" {
 
 
     void launchVolumeFromPBO(void* devPtr, int width, int height, const float* invPVMatrix,
-        const float* d_particles_xyz, int numParticles, float supportRadius,
+        const float* d_particles_xyz, int numParticles,
         float3 bboxMin, float3 bboxMax,
         const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells) {
         if (!devPtr || width <= 0 || height <= 0 || !invPVMatrix) return;
@@ -590,7 +670,7 @@ extern "C" {
         dim3 block(16, 16);
         dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
 
-        volumeKernelWater << <grid, block >> > (d_buf, width, height, invPV, d_particles_xyz, numParticles, supportRadius, bboxMin, bboxMax, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells);
+        volumeKernelWater << <grid, block >> > (d_buf, width, height, invPV, d_particles_xyz, numParticles, bboxMin, bboxMax, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells);
 
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) {
@@ -605,7 +685,7 @@ extern "C" {
 
     // New launcher for the debug density kernel
     void launchDebugDensityFromPBO(void* devPtr, int width, int height, const float* invPVMatrix,
-        const float* d_particles_xyz, int numParticles, float supportRadius,
+        const float* d_particles_xyz, int numParticles,
         float3 bboxMin, float3 bboxMax,
         const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells) {
         if (!devPtr || width <= 0 || height <= 0 || !invPVMatrix) return;
@@ -619,7 +699,7 @@ extern "C" {
         dim3 block(16, 16);
         dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
 
-        debugKernelDensity << <grid, block >> > (d_buf, width, height, invPV, d_particles_xyz, numParticles, supportRadius, bboxMin, bboxMax, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells);
+        debugKernelDensity << <grid, block >> > (d_buf, width, height, invPV, d_particles_xyz, numParticles, bboxMin, bboxMax, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells);
 
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) {
