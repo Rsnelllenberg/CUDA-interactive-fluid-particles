@@ -74,7 +74,7 @@ struct predict_function
         // apply gravity only on Y axis (gravity is a scalar in SimParams)
         vel.y += cudaParams.gravity * deltaTime;
         // integrate position
-        pos += vel * deltaTime;
+        pos += vel * deltaTime * 0.01f;
 
         // store new position and velocity (float3)
         thrust::get<0>(t) = make_float3(pos.x, pos.y, pos.z);
@@ -184,6 +184,43 @@ __global__ void computeDensityD(float* densities,
     near_densities[index] = near_density;
 }
 
+__device__ void resolveBounderyCollisions(float deltaTime, float3& pos, float3& vel)
+{
+    float3 worldMin = cudaParams.worldOrigin;
+    float3 worldMax = cudaParams.worldOrigin + cudaParams.worldSize;
+    const float restitution = 0.9f;       // bounce damping (0..1)
+
+    // X axis
+    if (pos.x > worldMax.x) {
+        pos.x = worldMax.x;
+		vel.x = vel.x * -restitution;
+    }
+    if (pos.x < worldMin.x) {
+		pos.x = worldMin.x;
+		vel.x = vel.x * -restitution;
+    }
+
+    // Y axis
+    if (pos.y > worldMax.y) {
+		pos.y = worldMax.y;
+		vel.y = vel.y * -restitution;
+    }
+    if (pos.y < worldMin.y) {
+		pos.y = worldMin.y;
+		vel.y = vel.y * -restitution;
+    }
+
+    // Z axis
+    if (pos.z > worldMax.z) {
+		pos.z = worldMax.z;
+		vel.z = vel.z * -restitution;
+    }
+    if (pos.z < worldMin.z) {
+		pos.z = worldMin.z;
+		vel.z = vel.z * -restitution;
+    }
+}
+
 // Kernel: compute forces and update velocities, write back to original order (using gridParticleIndex)
 __global__ void computeForcesD(float3* newVelOut, // pointer to original-order velocities (as float3)
     float3* newPosOut,
@@ -285,86 +322,13 @@ __global__ void computeForcesD(float3* newVelOut, // pointer to original-order v
 
     // acceleration = combined / density_i
     float3 accel = combined / density_i;
-    accel.y += cudaParams.gravity;
+    //accel.y += cudaParams.gravity;
 
     // integrate velocity semi-implicitly
     vel += accel * deltaTime;
     pos += vel * deltaTime;
 
-    float3 worldMin = cudaParams.worldOrigin;
-    float3 worldMax = cudaParams.worldOrigin + cudaParams.worldSize;
-
-    // Improved boundary handling:
-    // - clamp position to the boundary
-    // - compute penetration and a corrective velocity that would remove penetration over one timestep
-    // - ensure the final velocity component points out of the boundary (away from the wall)
-    //   rather than blindly reversing it (which can push the particle back inside on the next tick).
-    const float restitution = 0.9f;       // bounce damping (0..1)
-    const float velEpsilon = 1e-4f;       // threshold to suppress jitter
-    const float pushStrength = 1.0f;      // scale factor for corrective velocity
-    float invDt = 1.0f / max(deltaTime, 1e-6f);
-
-    // X axis
-    if (pos.x > worldMax.x) {
-        float penetration = pos.x - worldMax.x;
-        pos.x = worldMax.x;
-        // corrective velocity (negative) to remove penetration over one timestep
-        float corrective = -(penetration * invDt * pushStrength);
-        // base: if current velocity points outwards (positive), flip it to point inward with restitution;
-        // otherwise leave as-is (already pointing inward).
-        float base = (vel.x > 0.0f) ? (-vel.x * restitution) : vel.x;
-        // choose the velocity that points more strongly inward (more negative)
-        vel.x = fminf(base, corrective);
-        if (fabsf(vel.x) < velEpsilon) vel.x = 0.0f;
-    }
-    if (pos.x < worldMin.x) {
-        float penetration = worldMin.x - pos.x;
-        pos.x = worldMin.x;
-        // corrective velocity (positive)
-        float corrective = (penetration * invDt * pushStrength);
-        // base: if current velocity points outwards (negative), flip it to point inward with restitution;
-        // otherwise leave as-is (already pointing inward).
-        float base = (vel.x < 0.0f) ? (-vel.x * restitution) : vel.x;
-        // choose the velocity that points more strongly inward (more positive)
-        vel.x = fmaxf(base, corrective);
-        if (fabsf(vel.x) < velEpsilon) vel.x = 0.0f;
-    }
-
-    // Y axis
-    if (pos.y > worldMax.y) {
-        float penetration = pos.y - worldMax.y;
-        pos.y = worldMax.y;
-        float corrective = -(penetration * invDt * pushStrength);
-        float base = (vel.y > 0.0f) ? (-vel.y * restitution) : vel.y;
-        vel.y = fminf(base, corrective);
-        if (fabsf(vel.y) < velEpsilon) vel.y = 0.0f;
-    }
-    if (pos.y < worldMin.y) {
-        float penetration = worldMin.y - pos.y;
-        pos.y = worldMin.y;
-        float corrective = (penetration * invDt * pushStrength);
-        float base = (vel.y < 0.0f) ? (-vel.y * restitution) : vel.y;
-        vel.y = fmaxf(base, corrective);
-        if (fabsf(vel.y) < velEpsilon) vel.y = 0.0f;
-    }
-
-    // Z axis
-    if (pos.z > worldMax.z) {
-        float penetration = pos.z - worldMax.z;
-        pos.z = worldMax.z;
-        float corrective = -(penetration * invDt * pushStrength);
-        float base = (vel.z > 0.0f) ? (-vel.z * restitution) : vel.z;
-        vel.z = fminf(base, corrective);
-        if (fabsf(vel.z) < velEpsilon) vel.z = 0.0f;
-    }
-    if (pos.z < worldMin.z) {
-        float penetration = worldMin.z - pos.z;
-        pos.z = worldMin.z;
-        float corrective = (penetration * invDt * pushStrength);
-        float base = (vel.z < 0.0f) ? (-vel.z * restitution) : vel.z;
-        vel.z = fmaxf(base, corrective);
-        if (fabsf(vel.z) < velEpsilon) vel.z = 0.0f;
-    }
+    resolveBounderyCollisions(deltaTime, pos, vel);
 
     // Scatter back to original particle order
     uint originalIndex = gridParticleIndex[index];
@@ -409,28 +373,19 @@ extern "C"
     {
         if (numParticles == 0) return;
 
-        // Allocate temporary buffers for predicted positions/velocities (float3 arrays)
-        float3* d_predicted_pos = nullptr;
-        float3* d_predicted_vel = nullptr;
-        size_t bytesF3 = static_cast<size_t>(numParticles) * sizeof(float3);
-        checkCudaErrors(cudaMalloc((void**)&d_predicted_pos, bytesF3));
-        checkCudaErrors(cudaMalloc((void**)&d_predicted_vel, bytesF3));
-
         // 1) Predict positions/velocities into the temporary predicted buffers
         {
             thrust::device_ptr<float3> d_orig_pos3((float3*)pos_buffer);
             thrust::device_ptr<float3> d_orig_vel3((float3*)vel_buffer);
-            thrust::device_ptr<float3> d_pred_pos3(d_predicted_pos);
-            thrust::device_ptr<float3> d_pred_vel3(d_predicted_vel);
 
             thrust::for_each(
-                thrust::make_zip_iterator(thrust::make_tuple(d_orig_pos3, d_orig_vel3, d_pred_pos3, d_pred_vel3)),
-                thrust::make_zip_iterator(thrust::make_tuple(d_orig_pos3 + numParticles, d_orig_vel3 + numParticles, d_pred_pos3 + numParticles, d_pred_vel3 + numParticles)),
-                predict_to_buf_function(deltaTime));
+                thrust::make_zip_iterator(thrust::make_tuple(d_orig_pos3, d_orig_vel3)),
+                thrust::make_zip_iterator(thrust::make_tuple(d_orig_pos3 + numParticles, d_orig_vel3 + numParticles)),
+                predict_function(deltaTime));
         }
 
         // 2) Build hash from predicted positions and sort
-        calcHash(gridParticleHash, gridParticleIndex, (float*)d_predicted_pos, static_cast<int>(numParticles));
+        calcHash(gridParticleHash, gridParticleIndex, (float*)pos_buffer, static_cast<int>(numParticles));
         sortParticles(gridParticleHash, gridParticleIndex, numParticles);
 
         // 3) Reorder predicted data into sorted arrays and compute cellStart/cellEnd
@@ -441,8 +396,8 @@ extern "C"
             sortedVel,
             gridParticleHash,
             gridParticleIndex,
-            (float*)d_predicted_pos,
-            (float*)d_predicted_vel,
+            pos_buffer,
+            vel_buffer,
             numParticles,
             numCells);
 
@@ -462,20 +417,6 @@ extern "C"
             getLastCudaError("Kernel execution failed: computeDensityD");
         }
 
-        // 5) Reorder original (unchanged) pos/vel into the same sorted arrays (overwrite sortedPos/sortedVel)
-        //    This yields sorted original positions/velocities arranged in the predicted-hash order,
-        //    so neighbor indices correspond to predicted positions while forces use original positions/velocities.
-        reorderDataAndFindCellStart(cellStart,
-            cellEnd,
-            sortedPos,
-            sortedVel,
-            gridParticleHash,
-            gridParticleIndex,
-            pos_buffer,
-            vel_buffer,
-            numParticles,
-            numCells);
-
         // 6) Compute forces using sorted original pos/vel and densities computed from predicted positions.
         {
             uint numThreads = 0, numBlocks = 0;
@@ -488,8 +429,6 @@ extern "C"
         // 7) cleanup temporaries
         cudaFree(d_densities);
         cudaFree(d_near_densities);
-        cudaFree(d_predicted_pos);
-        cudaFree(d_predicted_vel);
     }
 
     void sortParticles(uint* dGridParticleHash, uint* dGridParticleIndex, uint numParticles)

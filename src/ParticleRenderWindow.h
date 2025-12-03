@@ -72,23 +72,23 @@ private:
     CameraState cam_;
 
     // UI-controlled parameters (copy of renderer internals we expose)
-	glm::vec3 ui_boxMin_{ -15.0f, -8.0f, -8.0f };
-	glm::vec3 ui_boxMax_{ 15.0f,  8.0f,  8.0f };
+	glm::vec3 ui_boxMin_{ -30.0f, -10.0f, -15.0f };
+	glm::vec3 ui_boxMax_{ 30.0f,  10.0f,  15.0f };
     float ui_particleRadius_{ 0.5f };
-    float ui_gravity_{ 9.81f };
+    float ui_gravity_{ 1.0f };
 
 	// Add ray step size UI value (exposed to renderer / volume renderer sampling)
     float ui_rayStepSize_{ 0.5f };
 
 	// fluid parameters
 	float ui_particleMass_{ 0.8 };
-    float ui_restDensity_{ 2.0f };
-    float ui_viscosity_{ 1.0f };
-	float ui_bulkModulus_{ 2.0f };
+    float ui_restDensity_{ 4.0f };
+    float ui_viscosity_{ 0.5f };
+	float ui_bulkModulus_{ 400.0f };
 
 	// ui_simSpeed_ scales the timestep passed to the simulator (1.0 = realtime).
 // ui_maxFps_ when > 0 enforces a maximum framerate (frames per second).
-	float ui_simSpeed_ = 0.1f;
+	float ui_simSpeed_ = 2.0f;
 	int   ui_maxFps_ = 0; // 0 = unlimited
 
     // ImGui context flags / glsl version

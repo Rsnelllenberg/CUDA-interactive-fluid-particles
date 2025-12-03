@@ -681,11 +681,15 @@ void ParticleRenderer::particleVolumeRenderer(float3 bboxMin, float3 bboxMax)
 
     // Ask CUDA to fill the mapped linear buffer (uchar4 per pixel) with volume rendering
     // Pass particle pointer and metadata (or nullptr to use procedural fallback).
-    // New: also pass the sorted positions + grid cell start/end so the renderer can use the hash grid.
     launchVolumeFromPBO(devPtr, texW_, texH_, invPVptr,
         particlesPtr, numParts, particleRadius_,
         bboxMin, bboxMax,
         m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
+
+  //  launchDebugDensityFromPBO(devPtr, texW_, texH_, invPVptr,
+  //      particlesPtr, numParts, particleRadius_,
+  //      bboxMin, bboxMax,
+		//m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
 
     // Unmap PBO so GL can use it
     cerr = cudaGraphicsUnmapResources(1, &cudaPboResource_, 0);

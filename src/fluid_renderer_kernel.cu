@@ -227,6 +227,16 @@ __device__ float sampleDensityFromParticlesGrid(const float* d_sortedPos_xyz, co
     return density;
 }
 
+// sample density at pos using available data (wrapper used for gradient calc)
+__device__ float sampleDensityAny(const float* d_particles_xyz, int numParticles, const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells, float3 pos, float supportRadius) {
+    if (d_sortedPos_xyz && d_cellStart && d_cellEnd && numCells > 0) {
+        return sampleDensityFromParticlesGrid(d_sortedPos_xyz, d_cellStart, d_cellEnd, numParticles, pos, supportRadius);
+    }
+    else {
+        return sampleDensityProcedural(pos);
+    }
+}
+
 // ---- Water-like volume kernel and helper device functions ----
 
 // refract helper (GLSL-like) - I is incident direction, N is normal, eta is ratio (eta = n1/n2)
@@ -242,14 +252,51 @@ __device__ inline float fresnelSchlick(float cosTheta, float F0) {
     return F0 + (1.0f - F0) * powf(1.0f - cosTheta, 5.0f);
 }
 
-// sample density at pos using available data (wrapper used for gradient calc)
-__device__ float sampleDensityAny(const float* d_particles_xyz, int numParticles, const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells, float3 pos, float supportRadius) {
-    if (d_sortedPos_xyz && d_cellStart && d_cellEnd && numCells > 0) {
-        return sampleDensityFromParticlesGrid(d_sortedPos_xyz, d_cellStart, d_cellEnd, numParticles, pos, supportRadius);
+// helper to pack float3 color into uchar4 buffer (deduplicates repeated code)
+__device__ inline void storeColorToBuf(uchar4* buf, int idx, const float3 color) {
+    unsigned char r = (unsigned char)(clamp(color.x, 0.0f, 1.0f) * 255.0f);
+    unsigned char g = (unsigned char)(clamp(color.y, 0.0f, 1.0f) * 255.0f);
+    unsigned char b = (unsigned char)(clamp(color.z, 0.0f, 1.0f) * 255.0f);
+    buf[idx] = make_uchar4(r, g, b, 255);
+}
+
+// compute numeric gradient of density field and return normalized normal
+// returns a unit-length normal (pointing out of higher density region)
+// encapsulates density sampling so the kernel stays readable
+__device__ float3 computeVolumeNormalAny(
+    const float* d_particles_xyz, int numParticles,
+    const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells,
+    float3 pos, float supportRadius)
+{
+    // central difference step - proportional to support radius but clamped to a small epsilon
+    float eps = fmaxf(supportRadius * 0.25f, 0.005f);
+
+    // sample densities around pos
+    float3 ppx = make_float3(pos.x + eps, pos.y, pos.z);
+    float3 pmx = make_float3(pos.x - eps, pos.y, pos.z);
+    float3 ppy = make_float3(pos.x, pos.y + eps, pos.z);
+    float3 pmy = make_float3(pos.x, pos.y - eps, pos.z);
+    float3 ppz = make_float3(pos.x, pos.y, pos.z + eps);
+    float3 pmz = make_float3(pos.x, pos.y, pos.z - eps);
+
+    float dx = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppx, supportRadius)
+             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmx, supportRadius);
+    float dy = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppy, supportRadius)
+             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmy, supportRadius);
+    float dz = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppz, supportRadius)
+             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmz, supportRadius);
+
+    float3 grad = make_float3(dx, dy, dz) * (0.5f / eps);
+
+    // We want a normal pointing out from the higher-density region (surface normal).
+    // If density is higher inside the fluid, grad points towards higher density; invert to get outward normal.
+    float3 n = normalize(-grad);
+
+    // Fallback if gradient is zero
+    if (isnan(n.x) || isnan(n.y) || isnan(n.z)) {
+        return make_float3(0.0f, 1.0f, 0.0f);
     }
-    else {
-        return sampleDensityProcedural(pos);
-    }
+    return n;
 }
 
 __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
@@ -275,10 +322,7 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
     if (fabsf(worldNear4.w) < 1e-6f || fabsf(worldFar4.w) < 1e-6f) {
         float3 dir = make_float3(clipFar.x, clipFar.y, clipFar.z);
         float3 envCol = sampleEnvironmentMap(dir);
-        unsigned char r = (unsigned char)(clamp(envCol.x, 0.0f, 1.0f) * 255.0f);
-        unsigned char g = (unsigned char)(clamp(envCol.y, 0.0f, 1.0f) * 255.0f);
-        unsigned char b = (unsigned char)(clamp(envCol.z, 0.0f, 1.0f) * 255.0f);
-        buf[idx] = make_uchar4(r, g, b, 255);
+        storeColorToBuf(buf, idx, envCol);
         return;
     }
     float invWn = 1.0f / worldNear4.w;
@@ -292,10 +336,7 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
     float rayLen = length(rayDir);
     if (rayLen < 1e-6f) {
         float3 envCol = sampleEnvironmentMap(rayDir);
-        unsigned char r = (unsigned char)(clamp(envCol.x, 0.0f, 1.0f) * 255.0f);
-        unsigned char g = (unsigned char)(clamp(envCol.y, 0.0f, 1.0f) * 255.0f);
-        unsigned char b = (unsigned char)(clamp(envCol.z, 0.0f, 1.0f) * 255.0f);
-        buf[idx] = make_uchar4(r, g, b, 255);
+        storeColorToBuf(buf, idx, envCol);
         return;
     }
     rayDir = normalize(rayDir);
@@ -304,10 +345,7 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
     float tnear, tfar;
     if (!rayBoxIntersect(worldNear, rayDir, bboxMin, bboxMax, 0.0f, 1e20f, tnear, tfar)) {
         float3 envCol = sampleEnvironmentMap(rayDir);
-        unsigned char r = (unsigned char)(clamp(envCol.x, 0.0f, 1.0f) * 255.0f);
-        unsigned char g = (unsigned char)(clamp(envCol.y, 0.0f, 1.0f) * 255.0f);
-        unsigned char b = (unsigned char)(clamp(envCol.z, 0.0f, 1.0f) * 255.0f);
-        buf[idx] = make_uchar4(r, g, b, 255);
+        storeColorToBuf(buf, idx, envCol);
         return;
     }
 
@@ -315,85 +353,104 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
     float dt = cudaParams.rayStepSize;
     float invDt = cudaPreCalculatedRayValues.invRayStep;
     int steps = max(1, (int)((tfar - tnear) * invDt));
-    float t = tnear;
 
     // simple threshold: if density (relative to restDensity) is >= this -> semi-transparent blue contribution
-    const float waterThresholdRel = cudaParams.restDensity * 0.7f;
+    const float waterThresholdRel = cudaParams.restDensity * 0.2f;
 
     float3 accumColor = make_float3(0.0f, 0.0f, 0.0f);
     float accumAlpha = 0.0f;
 
+    float3 pos = worldNear + rayDir * tnear;
+	float3 rayStep = rayDir * dt;
+
+	uint previousMaterial = 0; // start in air
+	uint currentMaterial = 0; // start in air
+    // parameters for optical behavior
+    const float refractiveIndexWater = 1.333f;
+    const float baseF0 = 0.02f; // base reflectivity for water
+    // tuned water tint (clear water is desaturated, slightly green-blue)
+    const float3 waterTint = make_float3(0.02f, 0.12f, 0.18f);
+
     for (int i = 0; i < steps; ++i) {
-        float sampleT = t + 0.5f * dt;
-        float3 pos = worldNear + rayDir * sampleT;
 
         // sample kernel sum (particles or procedural)
-        float kernelSum = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos, supportRadius);
-
-        // convert to physical density and compare relative to rest density
-        float physicalDensity = kernelSum * cudaParams.particleMass;
+        float density = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos, supportRadius);
+        float physicalDensity = density * cudaParams.particleMass;
         float refDensity = cudaParams.restDensity;
-        float densityRel = (refDensity > 0.0f) ? (physicalDensity / refDensity) : 0.0f;
 
-        if (densityRel >= waterThresholdRel) {
-            // compute a local normal from density gradient (central differences)
-            float eps = fmaxf(1e-3f, supportRadius * 0.5f);
-            float dx = (sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos + make_float3(eps, 0, 0), supportRadius)
-                      - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos - make_float3(eps, 0, 0), supportRadius)) * (0.5f / eps);
-            float dy = (sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos + make_float3(0, eps, 0), supportRadius)
-                      - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos - make_float3(0, eps, 0), supportRadius)) * (0.5f / eps);
-            float dz = (sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos + make_float3(0, 0, eps), supportRadius)
-                      - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos - make_float3(0, 0, eps), supportRadius)) * (0.5f / eps);
+        if (physicalDensity >= waterThresholdRel) {
+            currentMaterial = 1; // inside water
 
-            float3 grad = make_float3(dx, dy, dz);
-            float glen = length(grad);
-            // Normal should point from fluid -> air (surface normal outwards). density gradient points towards increasing density (into fluid),
-            // so we take -grad to get outward normal.
-            float3 N = (glen > 1e-6f) ? normalize(-grad) : make_float3(0.0f, 1.0f, 0.0f);
+            // opacity: map density to opacity so denser regions are less transparent
+            float excess = physicalDensity - waterThresholdRel;
+            float denom = fmaxf(refDensity * 0.8f, 1e-6f);
+            float opacity = clamp(0.02f + 0.8f * (excess / denom), 0.02f, 0.85f);
 
-            // material indices
-            float nAir = (float)cudaParams.refractionIndexAir;
-            float nFluid = (float)cudaParams.refractionIndexFluid;
-            // eta = n1 / n2  (incident medium / transmitted medium)
-            float eta = nAir / nFluid;
-
-            // compute refracted direction (if TIR occurs refractVec returns zero)
-            float3 refrDir = refractVec(rayDir, N, eta);
-            bool tir = (fabsf(refrDir.x) < 1e-6f && fabsf(refrDir.y) < 1e-6f && fabsf(refrDir.z) < 1e-6f);
-
-            // reflection direction
-            float3 reflDir = reflect(rayDir, N);
-
-            // Fresnel: compute F0 for dielectric and use Schlick
-            float F0 = powf((nAir - nFluid) / (nAir + nFluid), 2.0f);
-            float cosTheta = clamp(dot(-rayDir, N), 0.0f, 1.0f);
-            float fresnel = fresnelSchlick(cosTheta, F0);
-
-            // sample environment for transmitted and reflected rays
-            float3 envTrans = make_float3(0.0f, 0.0f, 0.0f);
-            if (!tir) envTrans = sampleEnvironmentMap(refrDir);
-            // when TIR occurs, treat envTrans as black and use reflected env
-            float3 envRefl = sampleEnvironmentMap(reflDir);
-
-            // combine according to fresnel (fresnel gives reflection weight)
-            float3 envCombined = envRefl * fresnel + envTrans * (1.0f - fresnel);
-
-            // tint the transmitted color slightly towards water color to give the blue look
-            const float3 waterTint = make_float3(0.0f, 0.1f, 0.9f);
-            float3 sampleCol = lerp(waterTint * 0.9f + envCombined * 0.1f, envCombined, 0.35f);
-
-            // opacity: simple mapping from how much above threshold (kept small so it's translucent)
-            float opacity = 0.05f;
+            // Beer-Lambert style tinting: transmitted light is tinted by waterTint scaled by density
+            float transmittance = expf(-0.5f * (physicalDensity / fmaxf(refDensity, 1e-6f)));
+            float3 localColor = waterTint * (1.0f - transmittance) + make_float3(transmittance, transmittance, transmittance) * 0.5f;
 
             // front-to-back compositing
             float oneMinusA = 1.0f - accumAlpha;
-            accumColor = accumColor + sampleCol * (opacity * oneMinusA);
+            accumColor = accumColor + localColor * (opacity * oneMinusA);
             accumAlpha += opacity * oneMinusA;
 
             if (accumAlpha >= 0.995f) break;
         }
+        else {
+            currentMaterial = 0; // in air
+        }
 
-        t += dt;
+        if (previousMaterial != currentMaterial) {
+            // material boundary crossed, LIGHT REFRACTION EFFECT
+            // compute surface normal at boundary
+            float3 normal = computeVolumeNormalAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos, supportRadius);
+
+            // incident is current rayDir
+            float cosTheta = clamp(dot(-rayDir, normal), 0.0f, 1.0f);
+            float F = fresnelSchlick(cosTheta, baseF0);
+
+            // compute reflection direction (for environment reflection)
+            float3 reflectDir = rayDir - 2.0f * dot(rayDir, normal) * normal;
+            reflectDir = normalize(reflectDir);
+
+            // if entering water: air -> water
+            if (previousMaterial == 0 && currentMaterial == 1) {
+                float eta = 1.0f / refractiveIndexWater;
+                float3 refracted = refractVec(rayDir, normal, eta);
+                // if total internal reflection k<0 earlier returns zero vector -> use reflection then
+                if (length(refracted) > 1e-6f) {
+                    rayDir = normalize(refracted);
+                }
+                else {
+                    rayDir = reflectDir; // fallback to reflection
+                }
+            }
+            else if (previousMaterial == 1 && currentMaterial == 0) {
+                // exiting water: water -> air
+                float eta = refractiveIndexWater / 1.0f;
+                float3 refracted = refractVec(rayDir, normal, eta);
+                if (length(refracted) > 1e-6f) {
+                    rayDir = normalize(refracted);
+                }
+                else {
+                    rayDir = reflectDir;
+                }
+            }
+
+            // Add a reflection contribution at the boundary based on Fresnel term
+            float3 envReflection = sampleEnvironmentMap(reflectDir);
+            float boundaryReflectionStrength = F * (1.0f - accumAlpha);
+            accumColor += envReflection * boundaryReflectionStrength;
+            accumAlpha += boundaryReflectionStrength;
+            if (accumAlpha >= 0.995f) break;
+
+            // update ray step to the new direction
+            rayStep = rayDir * dt;
+        }
+
+        previousMaterial = currentMaterial;
+        pos += rayStep;
     }
 
     // composite accumulated volume color over environment map background
@@ -402,12 +459,113 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
     float oneMinusAccum = 1.0f - accumAlpha;
     float3 finalCol = accumColor + envCol * oneMinusAccum;
 
-    unsigned char rr = (unsigned char)(clamp(finalCol.x, 0.0f, 1.0f) * 255.0f);
-    unsigned char gg = (unsigned char)(clamp(finalCol.y, 0.0f, 1.0f) * 255.0f);
-    unsigned char bb = (unsigned char)(clamp(finalCol.z, 0.0f, 1.0f) * 255.0f);
-    unsigned char aa = (unsigned char)(255.0f);
-    buf[idx] = make_uchar4(rr, gg, bb, aa);
+    storeColorToBuf(buf, idx, finalCol);
 }
+
+
+// ---------------- Debug density visualization kernel ----------------
+// Visualizes the density field:
+// - densities lower than rest density -> blue
+// - densities close to rest density -> white
+// - densities above rest density -> red
+__global__ void debugKernelDensity(uchar4* buf, int w, int h, Mat4 invPV,
+    const float* d_particles_xyz, int numParticles, float supportRadius,
+    float3 bboxMin, float3 bboxMax,
+    const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells)
+{
+    int px = blockIdx.x * blockDim.x + threadIdx.x;
+    int py = blockIdx.y * blockDim.y + threadIdx.y;
+    if (px >= w || py >= h) return;
+    int idx = py * w + px;
+
+    // compute NDC coordinates (center of pixel)
+    float ndcX = ((px + cudaPreCalculatedRayValues.halfPixel) * cudaPreCalculatedRayValues.invWidthTimes2) - 1.0f;
+    float ndcY = 1.0f - ((py + cudaPreCalculatedRayValues.halfPixel) * cudaPreCalculatedRayValues.invHeightTimes2);
+
+    // compute world-space positions for near and far plane
+    float4 clipNear = make_float4(ndcX, ndcY, -1.0f, 1.0f);
+    float4 clipFar = make_float4(ndcX, ndcY, 1.0f, 1.0f);
+
+    float4 worldNear4 = mulMat4Vec4(invPV, clipNear);
+    float4 worldFar4 = mulMat4Vec4(invPV, clipFar);
+    if (fabsf(worldNear4.w) < 1e-6f || fabsf(worldFar4.w) < 1e-6f) {
+        // no valid ray -> black
+        buf[idx] = make_uchar4(0, 0, 0, 255);
+        return;
+    }
+    float invWn = 1.0f / worldNear4.w;
+    float invWf = 1.0f / worldFar4.w;
+    float4 wn = worldNear4 * invWn;
+    float4 wf = worldFar4 * invWf;
+    float3 worldNear = make_float3(wn.x, wn.y, wn.z);
+    float3 worldFar = make_float3(wf.x, wf.y, wf.z);
+
+    float3 rayDir = worldFar - worldNear;
+    float rayLen = length(rayDir);
+    if (rayLen < 1e-6f) {
+        buf[idx] = make_uchar4(0, 0, 0, 255);
+        return;
+    }
+    rayDir = normalize(rayDir);
+
+    // intersect with provided bbox
+    float tnear, tfar;
+    if (!rayBoxIntersect(worldNear, rayDir, bboxMin, bboxMax, 0.0f, 1e20f, tnear, tfar)) {
+        // outside volume -> black
+        buf[idx] = make_uchar4(0, 0, 0, 255);
+        return;
+    }
+
+    // step along ray and compute maximum density ratio encountered
+    float dt = cudaParams.rayStepSize;
+    float invDt = cudaPreCalculatedRayValues.invRayStep;
+    int steps = max(1, (int)((tfar - tnear) * invDt));
+    float t = tnear;
+
+    float maxDensityRel = 0.0f;
+    for (int i = 0; i < steps; ++i) {
+        float sampleT = t + 0.5f * dt;
+        float3 pos = worldNear + rayDir * sampleT;
+
+        // sample kernel sum (particles or procedural)
+        float kernelSum = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos, supportRadius);
+
+        // physical density
+        float physicalDensity = kernelSum * cudaParams.particleMass;
+        float refDensity = cudaParams.restDensity;
+        float densityRel = (refDensity > 0.0f) ? (physicalDensity / refDensity) : 0.0f;
+
+        // track maximum encountered ratio
+        if (densityRel > maxDensityRel) maxDensityRel = densityRel;
+
+        t += dt;
+    }
+
+    // Map maxDensityRel to color:
+    //  - [0,1] -> blue -> white
+    //  - [1,2+] -> white -> red (clamp above 2)
+    const float3 blue = make_float3(0.0f, 0.0f, 1.0f);
+    const float3 white = make_float3(1.0f, 1.0f, 1.0f);
+    const float3 red = make_float3(1.0f, 0.0f, 0.0f);
+
+    float3 color;
+    if (maxDensityRel <= 1.0f) {
+        float tcol = fminf(fmaxf(maxDensityRel, 0.0f), 1.0f);
+        // lerp(blue, white, tcol)
+        color = blue * (1.0f - tcol) + white * tcol;
+    }
+    else {
+        // map [1, 2] -> [white, red]
+        float tcol = fminf(fmaxf((maxDensityRel - 1.0f) / 1.0f, 0.0f), 1.0f);
+        color = white * (1.0f - tcol) + red * tcol;
+    }
+
+    unsigned char rr = (unsigned char)(clamp(color.x, 0.0f, 1.0f) * 255.0f);
+    unsigned char gg = (unsigned char)(clamp(color.y, 0.0f, 1.0f) * 255.0f);
+    unsigned char bb = (unsigned char)(clamp(color.z, 0.0f, 1.0f) * 255.0f);
+    buf[idx] = make_uchar4(rr, gg, bb, 255);
+}
+
 
 extern "C" {
 
@@ -437,6 +595,35 @@ extern "C" {
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) {
             fprintf(stderr, "volumeKernelWater launch error: %s\n", cudaGetErrorString(err));
+        }
+
+        err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) {
+            fprintf(stderr, "cudaDeviceSynchronize error: %s\n", cudaGetErrorString(err));
+        }
+    }
+
+    // New launcher for the debug density kernel
+    void launchDebugDensityFromPBO(void* devPtr, int width, int height, const float* invPVMatrix,
+        const float* d_particles_xyz, int numParticles, float supportRadius,
+        float3 bboxMin, float3 bboxMax,
+        const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells) {
+        if (!devPtr || width <= 0 || height <= 0 || !invPVMatrix) return;
+
+        Mat4 invPV;
+        memcpy(invPV.m, invPVMatrix, sizeof(invPV.m));
+
+        uchar4* d_buf = reinterpret_cast<uchar4*>(devPtr);
+
+        // launch 2D kernel over pixels: block (16x16) is a good default for image work
+        dim3 block(16, 16);
+        dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
+
+        debugKernelDensity << <grid, block >> > (d_buf, width, height, invPV, d_particles_xyz, numParticles, supportRadius, bboxMin, bboxMax, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells);
+
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            fprintf(stderr, "debugKernelDensity launch error: %s\n", cudaGetErrorString(err));
         }
 
         err = cudaDeviceSynchronize();
