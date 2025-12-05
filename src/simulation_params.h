@@ -19,16 +19,13 @@ struct SimParams
     uint numParticles;
     uint maxParticlesPerCell;
 
-    uint8_t refractionIndexAir;
     float gravity; // We only consider gravity in the y-axis for now
+    float bulk_modulus;
 
 	// fluid parameters
-    float particleMass;
     float restDensity;
-    float bulk_modulus;
     float viscosity;
-
-	uint8_t refractionIndexFluid;
+    //float refractionIndex; 
 
 };
 

@@ -147,7 +147,6 @@ __global__ void computeDensityD(float* densities,
     float3 posi = predictedPos[index];
     float h = cudaParams.particleRadius * 2;
 	float h2 = h * h;
-    float mass = cudaParams.particleMass;
 
     // Determine grid cell
     int3 gridPos = calcGridPos(posi);
@@ -171,8 +170,8 @@ __global__ void computeDensityD(float* densities,
 					if (h2 <= r_len2) continue;
 
 					float r_len = sqrtf(r_len2);
-                    density += mass * DensityKernel(r_len, h);
-					near_density += mass * NearDensityKernel(r_len, h); // near-density uses spiky kernel
+                    density += DensityKernel(r_len, h);
+					near_density += NearDensityKernel(r_len, h); // near-density uses spiky kernel
                 }
             }
         }
@@ -240,7 +239,6 @@ __global__ void computeForcesD(float3* newVelOut, // pointer to original-order v
     float3 pos = sortedPos[index];
     float3 vel = sortedVel[index];
     float h = cudaParams.particleRadius * 2;
-    float mass = cudaParams.particleMass;
     float restDensity = cudaParams.restDensity;
     float mu = cudaParams.viscosity;
 
@@ -311,7 +309,7 @@ __global__ void computeForcesD(float3* newVelOut, // pointer to original-order v
 
                     // viscosity contribution (standard form)
                     float lapVisc = viscosity_laplacian(r, h);
-                    forceViscosity += mu * mass * (velj - vel) / density_j * lapVisc;
+                    forceViscosity += mu * (velj - vel) / density_j * lapVisc;
                 }
             }
         }

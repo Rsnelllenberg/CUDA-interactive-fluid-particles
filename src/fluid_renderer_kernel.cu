@@ -190,7 +190,6 @@ __device__ float sampleDensityFromParticlesGrid(const float* d_sortedPos_xyz, co
     int3 gridPos = calcGridPos(p);
     float h = cudaParams.particleRadius * 2;
     float h2 = h * h;
-    float mass = cudaParams.particleMass;
 
     float density = 0.0f;
 
@@ -213,7 +212,7 @@ __device__ float sampleDensityFromParticlesGrid(const float* d_sortedPos_xyz, co
                     if (h2 <= r_len2) continue;
 
                     float r_len = sqrtf(r_len2);
-                    density += mass * DensityKernel(r_len, h);
+                    density += DensityKernel(r_len, h);
                 }
             }
         }
@@ -319,7 +318,6 @@ __device__ unsigned int classifyMaterialAndNormalAny(
     // use the same support as SPH code
     const float h = cudaParams.particleRadius * 2.0f;
     const float h2 = h * h;
-    const float mass = cudaParams.particleMass;
 
     float densitySum = 0.0f;
     float3 gradDensity = make_float3(0.0f, 0.0f, 0.0f);
@@ -348,10 +346,9 @@ __device__ unsigned int classifyMaterialAndNormalAny(
 
                         // density contribution (use r^2 kernel that avoids powf/sqrt)
                         float w = DensityKernel(r2, h); // cheap polynomial in r2
-                        densitySum += mass * w;
+                        densitySum += w;
 
-                        // add contribution: mass * gradScalarOverR * rvec
-                        gradDensity += rvec * (mass * DensityDerivative(r2,h));
+                        gradDensity += rvec * DensityDerivative(r2,h);
                     }
                 }
             }
@@ -375,10 +372,41 @@ __device__ unsigned int classifyMaterialAndNormalAny(
     return material;
 }
 
+// Ensure normal points opposite to the ray direction (i.e. roughly facing the camera)
+__device__ inline void orientNormalOppositeRay(float3& normal, const float3& rayDir)
+{
+    // If normal points in similar direction as rayDir (dot > 0), flip it.
+    float d = dot(normal, rayDir);
+    if (d > 0.0f) {
+        normal = make_float3(-normal.x, -normal.y, -normal.z);
+    }
+}
+
+//__device__ float sign(float x)
+//
+//{
+//
+//    const  int pos = signbit(x);
+//
+//    const int neg = signbit(-x);
+//
+//    return (pos - neg) / (pos + neg);
+//
+//}
+//
+//__device__ float3 sign(float3 x)
+//
+//{
+//	return make_float3(sign(x.x), sign(x.y), sign(x.z));
+//}
+
 __device__ void boxEdgeNormal(float3& pos, float3& bboxMin, float3& bboxMax, float3& normal)
 {
-    // normal is box edge normal TODO: more elegant?code
-    {
+	//if (pos.x != 0.0f && pos.y != 0.0f && pos.z != 0.0f) {
+ //       float3 minfaces = 1.0 + sign(bboxMin - pos);
+ //       float3 maxfaces = 1.0 + sign(pos - bboxMax);
+ //       normal = maxfaces - minfaces;
+ //   } else {
         // compute absolute distances to each face
         float dxMin = fabsf(pos.x - bboxMin.x);
         float dxMax = fabsf(bboxMax.x - pos.x);
@@ -405,7 +433,7 @@ __device__ void boxEdgeNormal(float3& pos, float3& bboxMin, float3& bboxMax, flo
         case 4: normal = make_float3(0.0f, 0.0f, -1.0f); break; // z == bboxMin
         case 5: default: normal = make_float3(0.0f, 0.0f, 1.0f); break;  // z == bboxMax
         }
-    }
+    //}
 }
 
 __device__ void setupCamera(int px, int py, Mat4& invPV, uchar4* buf, int idx, float3& worldNear, float3& worldFar, float3& rayDir, const float3& bboxMin, const float3& bboxMax, float& tnear, float& tfar, bool& retFlag)
@@ -516,10 +544,10 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
 
     if(tnear < 0.01f) {
         // starting inside the volume - classify initial material
-        previousMaterial = classifyMaterialAndNormalAny(
+        previousMaterial = classifyMaterialAny(
             d_particles_xyz, numParticles,
 			d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells,
-            pos, &normal);
+            pos);
 	}
 
     // parameters for optical behavior
@@ -533,9 +561,15 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
         if(i == steps) {
 			currentMaterial = 0; // at end, assume air
             boxEdgeNormal(pos, bboxMin, bboxMax, normal);
+            orientNormalOppositeRay(normal, rayDir);
         } else if (i == 0 && tnear > 1.0f) {
+            currentMaterial = classifyMaterialAny(
+                d_particles_xyz, numParticles,
+                d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells,
+                pos);
+
             boxEdgeNormal(pos, bboxMin, bboxMax, normal);
-            normal = make_float3(0.0f, 1.0f, 0.0f);
+            orientNormalOppositeRay(normal, rayDir);
         }
         else {
             currentMaterial = classifyMaterialAny(
@@ -561,6 +595,8 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
         }
 
         if (previousMaterial != currentMaterial) {
+
+			
 
             // incident is current rayDir
             float cosTheta = clamp(dot(-rayDir, normal), 0.0f, 1.0f);
@@ -680,9 +716,8 @@ __global__ void debugKernelDensity(uchar4* buf, int w, int h, Mat4 invPV,
         float kernelSum = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos);
 
         // physical density
-        float physicalDensity = kernelSum * cudaParams.particleMass;
         float refDensity = cudaParams.restDensity;
-        float densityRel = (refDensity > 0.0f) ? (physicalDensity / refDensity) : 0.0f;
+        float densityRel = (refDensity > 0.0f) ? (kernelSum / refDensity) : 0.0f;
 
         // track maximum encountered ratio
         if (densityRel > maxDensityRel) maxDensityRel = densityRel;

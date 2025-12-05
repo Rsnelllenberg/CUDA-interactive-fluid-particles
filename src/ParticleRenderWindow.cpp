@@ -173,7 +173,6 @@ bool ParticleRenderWindow::init() {
 
     uiSimParams_.particleRadius = ui_particleRadius_;
     uiSimParams_.gravity = ui_gravity_;
-    uiSimParams_.particleMass = ui_particleMass_;
 	uiSimParams_.restDensity = ui_restDensity_;
 	uiSimParams_.viscosity = ui_viscosity_;
 	uiSimParams_.bulk_modulus = ui_bulkModulus_;
@@ -184,7 +183,6 @@ bool ParticleRenderWindow::init() {
 
 	// push initial fluid params into renderer
 	renderer_.setRestDenstity(ui_restDensity_);
-	renderer_.setParticleMass(ui_particleMass_);
 	renderer_.setViscosity(ui_viscosity_);
 	renderer_.setSimulationBox(ui_boxMin_, ui_boxMax_);
 	renderer_.setParticleRadius(ui_particleRadius_);
@@ -274,10 +272,6 @@ void ParticleRenderWindow::drawUI() {
         if (ui_restDensity_ < 0.01f) ui_restDensity_ = 0.01f;
         renderer_.setRestDenstity(ui_restDensity_);
     }
-	if (ImGui::DragFloat("Particle Mass", &ui_particleMass_, 0.1f, 0.1f, 1e6f, "%.3f")) {
-        if (ui_particleMass_ < 0.1f) ui_particleMass_ = 0.1f;
-        renderer_.setParticleMass(ui_particleMass_);
-	}
     if (ImGui::DragFloat("Viscosity", &ui_viscosity_, 0.01f, 0.0f, 10.0f, "%.3f")) {
         if (ui_viscosity_ < 0.0f) ui_viscosity_ = 0.0f;
         renderer_.setViscosity(ui_viscosity_);

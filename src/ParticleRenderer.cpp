@@ -201,16 +201,12 @@ ParticleRenderer::ParticleRenderer(int numParticles)
     m_params.maxParticlesPerCell = 64u;
 
     // material / fluid parameters
-    m_params.particleMass = 1.0f;      // map rest density UI to refMass (user can adjust via setRestDensity)
     m_params.restDensity = 2.75;    // reasonable default rest density (water)
     m_params.bulk_modulus = 1e3f; // reasonable default bulk modulus
     m_params.viscosity = 0.1f; // viscosity coefficient
 
     // gravity is a single float (Y-axis magnitude)
     m_params.gravity = 9.81f;
-
-    m_params.refractionIndexAir = 1;
-    m_params.refractionIndexFluid = 1.33;
 
     // push initial params to device constant memory
     setSimParams(&m_params);
@@ -312,6 +308,7 @@ bool ParticleRenderer::init() {
 
     // --- load HDR equirectangular environment map and build cubemap faces ---
     const std::string hdrPath = "../resources/blue_photo_studio_4k.hdr";
+    //const std::string hdrPath = "../resources/moon_lab_2k.hdr";
     int hdrW = 0, hdrH = 0, hdrC = 0;
     float* hdrData = stbi_loadf(hdrPath.c_str(), &hdrW, &hdrH, &hdrC, 3);
     if (!hdrData) {
@@ -559,12 +556,6 @@ void ParticleRenderer::setParticleRadius(float particleRadius) {
 void ParticleRenderer::setGravity(float g) {
 	m_params.gravity = g;
 	setSimParams(&m_params);
-}
-
-void ParticleRenderer::setParticleMass(float particleMass)
-{
-    m_params.particleMass = particleMass;
-    setSimParams(&m_params);
 }
 
 

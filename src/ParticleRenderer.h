@@ -23,7 +23,6 @@ public:
 	void setSimulationBox(const glm::vec3& boxMin, const glm::vec3& boxMax);
 	void setParticleRadius(float supportRadius);
 	void setGravity(float g);
-	void setParticleMass(float particleMass);
 	void setViscosity(float v);
 	void setBulkModulus(float k);
     void setRayStepSize(float s);

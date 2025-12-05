@@ -81,8 +81,7 @@ private:
     float ui_rayStepSize_{ 1.0f };
 
 	// fluid parameters
-	float ui_particleMass_{ 0.8 };
-    float ui_restDensity_{ 4.0f };
+    float ui_restDensity_{ 5.0f };
     float ui_viscosity_{ 0.5f };
 	float ui_bulkModulus_{ 80.0f };
 
