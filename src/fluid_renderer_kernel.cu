@@ -12,13 +12,7 @@
 
 #include "helper_functions.cuh"
 #include <texture_types.h>
-
-__constant__ PreCalculatedRayValues cudaPreCalculatedRayValues;
-
-// small POD mat4 to pass as kernel parameter (copied by value)
-struct Mat4 {
-    float m[16];
-};
+#include "fluid_renderer_kernel.h"
 
 // Device-global texture objects for environment map faces (set from host once)
 __device__ cudaTextureObject_t dev_envFaces[6] = { 0,0,0,0,0,0 };
@@ -260,46 +254,63 @@ __device__ inline void storeColorToBuf(uchar4* buf, int idx, const float3 color)
     buf[idx] = make_uchar4(r, g, b, 255);
 }
 
-// compute numeric gradient of density field and return normalized normal
-// returns a unit-length normal (pointing out of higher density region)
-// encapsulates density sampling so the kernel stays readable
-__device__ float3 computeVolumeNormalAny(
+// VERY inefficient volume normal computation via density gradient (not used in final kernel)
+//__device__ float3 computeVolumeNormalAny(
+//    const float* d_particles_xyz, int numParticles,
+//    const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells,
+//    float3 pos)
+//{
+//	float supportRadius = cudaParams.particleRadius;
+//    // central difference step - proportional to support radius but clamped to a small epsilon
+//    float eps = fmaxf(supportRadius * 0.25f, 0.005f);
+//
+//    // sample densities around pos
+//    float3 ppx = make_float3(pos.x + eps, pos.y, pos.z);
+//    float3 pmx = make_float3(pos.x - eps, pos.y, pos.z);
+//    float3 ppy = make_float3(pos.x, pos.y + eps, pos.z);
+//    float3 pmy = make_float3(pos.x, pos.y - eps, pos.z);
+//    float3 ppz = make_float3(pos.x, pos.y, pos.z + eps);
+//    float3 pmz = make_float3(pos.x, pos.y, pos.z - eps);
+//
+//    float dx = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppx)
+//             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmx);
+//    float dy = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppy)
+//             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmy);
+//    float dz = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppz)
+//             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmz);
+//
+//    float3 grad = make_float3(dx, dy, dz) * (0.5f / eps);
+//
+//    // We want a normal pointing out from the higher-density region (surface normal).
+//    // If density is higher inside the fluid, grad points towards higher density; invert to get outward normal.
+//    float3 n = normalize(-grad);
+//
+//    // Fallback if gradient is zero
+//    if (isnan(n.x) || isnan(n.y) || isnan(n.z)) {
+//        return make_float3(0.0f, 1.0f, 0.0f);
+//    }
+//    return n;
+//}
+
+
+// Slightly more efficient than combined classifyMaterialAndNormalAny if only material ID is needed
+__device__ unsigned int classifyMaterialAny(
     const float* d_particles_xyz, int numParticles,
-    const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells,
+    const float* d_sortedPos_xyz, const unsigned int* cellStart, const unsigned int* cellEnd, unsigned int numCells,
     float3 pos)
 {
-	float supportRadius = cudaParams.particleRadius;
-    // central difference step - proportional to support radius but clamped to a small epsilon
-    float eps = fmaxf(supportRadius * 0.25f, 0.005f);
+    // sample kernel sum (particles or procedural) in a single call
+    float kernelSum = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, cellStart, cellEnd, numCells, pos);
 
-    // sample densities around pos
-    float3 ppx = make_float3(pos.x + eps, pos.y, pos.z);
-    float3 pmx = make_float3(pos.x - eps, pos.y, pos.z);
-    float3 ppy = make_float3(pos.x, pos.y + eps, pos.z);
-    float3 pmy = make_float3(pos.x, pos.y - eps, pos.z);
-    float3 ppz = make_float3(pos.x, pos.y, pos.z + eps);
-    float3 pmz = make_float3(pos.x, pos.y, pos.z - eps);
+    // classify material by physical density vs restDensity (same convention as before)
+    float physRef = cudaParams.restDensity;
+    const float thresholdFactor = 0.5f; // tune for thickness
+    unsigned int material = (physRef > 0.0f && kernelSum > physRef * thresholdFactor) ? 1u : 0u;
 
-    float dx = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppx)
-             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmx);
-    float dy = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppy)
-             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmy);
-    float dz = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppz)
-             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmz);
-
-    float3 grad = make_float3(dx, dy, dz) * (0.5f / eps);
-
-    // We want a normal pointing out from the higher-density region (surface normal).
-    // If density is higher inside the fluid, grad points towards higher density; invert to get outward normal.
-    float3 n = normalize(-grad);
-
-    // Fallback if gradient is zero
-    if (isnan(n.x) || isnan(n.y) || isnan(n.z)) {
-        return make_float3(0.0f, 1.0f, 0.0f);
-    }
-    return n;
+    return material;
 }
 
+// density and gradient direction calculations share much of the calculations, so do both at the same time
 __device__ unsigned int classifyMaterialAndNormalAny(
     const float* d_particles_xyz, int numParticles,
     const float* d_sortedPos_xyz, const unsigned int* cellStart, const unsigned int* cellEnd, unsigned int numCells,
@@ -336,46 +347,16 @@ __device__ unsigned int classifyMaterialAndNormalAny(
                         if (r2 >= h2) continue;               // outside kernel support
 
                         // density contribution (use r^2 kernel that avoids powf/sqrt)
-                        float w = poly6_kernel_from_r2(r2, h); // cheap polynomial in r2
+                        float w = DensityKernel(r2, h); // cheap polynomial in r2
                         densitySum += mass * w;
 
-                        // grad contribution: gradW = (dW/dr) * (rvec / r)
-                        // compute dW/dr / r without sqrt: for poly6 derivative dW/dr = -6*r*(h^2 - r^2)^2
-                        // so (dW/dr) / r = -6*(h^2 - r^2)^2 (uses r2 only)
-                        float term = h2 - r2;
-                        float gradScalarOverR = -6.0f * term * term; // equals (dW/dr)/r
                         // add contribution: mass * gradScalarOverR * rvec
-                        gradDensity.x += rvec.x * (mass * gradScalarOverR);
-                        gradDensity.y += rvec.y * (mass * gradScalarOverR);
-                        gradDensity.z += rvec.z * (mass * gradScalarOverR);
+                        gradDensity += rvec * (mass * DensityDerivative(r2,h));
                     }
                 }
             }
         }
     }
-    // brute-force fallback
-    else if (d_particles_xyz && numParticles > 0) {
-        for (int j = 0; j < numParticles; ++j) {
-            float px = d_particles_xyz[3 * j + 0];
-            float py = d_particles_xyz[3 * j + 1];
-            float pz = d_particles_xyz[3 * j + 2];
-            float3 pj = make_float3(px, py, pz);
-
-            float3 rvec = pos - pj;
-            float r2 = dot(rvec, rvec);
-            if (r2 >= h2) continue;
-
-            float w = poly6_kernel_from_r2(r2, h);
-            densitySum += mass * w;
-
-            float term = h2 - r2;
-            float gradScalarOverR = -6.0f * term * term;
-            gradDensity.x += rvec.x * (mass * gradScalarOverR);
-            gradDensity.y += rvec.y * (mass * gradScalarOverR);
-            gradDensity.z += rvec.z * (mass * gradScalarOverR);
-        }
-    }
-
     // compute normal from density gradient (points out of high-density region), always write outNormal
     float3 normal;
     float gradLen2 = dot(gradDensity, gradDensity);
@@ -388,22 +369,48 @@ __device__ unsigned int classifyMaterialAndNormalAny(
 
     // classify material by physical density vs restDensity
     float physRef = cudaParams.restDensity;
-    const float thresholdFactor = 0.2f; // tune for thickness
+    const float thresholdFactor = 0.8f; // tune for thickness
     unsigned int material = (physRef > 0.0f && densitySum > physRef * thresholdFactor) ? 1u : 0u;
 
     return material;
 }
 
-__global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
-    const float* d_particles_xyz, int numParticles,
-    float3 bboxMin, float3 bboxMax,
-    const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells) {
+__device__ void boxEdgeNormal(float3& pos, float3& bboxMin, float3& bboxMax, float3& normal)
+{
+    // normal is box edge normal TODO: more elegant?code
+    {
+        // compute absolute distances to each face
+        float dxMin = fabsf(pos.x - bboxMin.x);
+        float dxMax = fabsf(bboxMax.x - pos.x);
+        float dyMin = fabsf(pos.y - bboxMin.y);
+        float dyMax = fabsf(bboxMax.y - pos.y);
+        float dzMin = fabsf(pos.z - bboxMin.z);
+        float dzMax = fabsf(bboxMax.z - pos.z);
 
-    int px = blockIdx.x * blockDim.x + threadIdx.x;
-    int py = blockIdx.y * blockDim.y + threadIdx.y;
-    if (px >= w || py >= h) return;
-    int idx = py * w + px;
+        // find smallest distance -> closest face
+        float minDist = dxMin;
+        int faceIdx = 0; // 0: dxMin, 1: dxMax, 2: dyMin, 3: dyMax, 4: dzMin, 5: dzMax
+        if (dxMax < minDist) { minDist = dxMax; faceIdx = 1; }
+        if (dyMin < minDist) { minDist = dyMin; faceIdx = 2; }
+        if (dyMax < minDist) { minDist = dyMax; faceIdx = 3; }
+        if (dzMin < minDist) { minDist = dzMin; faceIdx = 4; }
+        if (dzMax < minDist) { minDist = dzMax; faceIdx = 5; }
 
+        // set outward normal for that face
+        switch (faceIdx) {
+        case 0: normal = make_float3(-1.0f, 0.0f, 0.0f); break; // x == bboxMin
+        case 1: normal = make_float3(1.0f, 0.0f, 0.0f); break;  // x == bboxMax
+        case 2: normal = make_float3(0.0f, -1.0f, 0.0f); break; // y == bboxMin
+        case 3: normal = make_float3(0.0f, 1.0f, 0.0f); break;  // y == bboxMax
+        case 4: normal = make_float3(0.0f, 0.0f, -1.0f); break; // z == bboxMin
+        case 5: default: normal = make_float3(0.0f, 0.0f, 1.0f); break;  // z == bboxMax
+        }
+    }
+}
+
+__device__ void setupCamera(int px, int py, Mat4& invPV, uchar4* buf, int idx, float3& worldNear, float3& worldFar, float3& rayDir, const float3& bboxMin, const float3& bboxMax, float& tnear, float& tfar, bool& retFlag)
+{
+    retFlag = true;
     // compute NDC coordinates (center of pixel)
     float ndcX = ((px + cudaPreCalculatedRayValues.halfPixel) * cudaPreCalculatedRayValues.invWidthTimes2) - 1.0f;
     float ndcY = 1.0f - ((py + cudaPreCalculatedRayValues.halfPixel) * cudaPreCalculatedRayValues.invHeightTimes2);
@@ -424,10 +431,10 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
     float invWf = 1.0f / worldFar4.w;
     float4 wn = worldNear4 * invWn;
     float4 wf = worldFar4 * invWf;
-    float3 worldNear = make_float3(wn.x, wn.y, wn.z);
-    float3 worldFar = make_float3(wf.x, wf.y, wf.z);
+    worldNear = make_float3(wn.x, wn.y, wn.z);
+    worldFar = make_float3(wf.x, wf.y, wf.z);
 
-    float3 rayDir = worldFar - worldNear;
+    rayDir = worldFar - worldNear;
     float rayLen = length(rayDir);
     if (rayLen < 1e-6f) {
         float3 envCol = sampleEnvironmentMap(rayDir);
@@ -437,20 +444,65 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
     rayDir = normalize(rayDir);
 
     // intersect with provided bbox
-    float tnear, tfar;
     if (!rayBoxIntersect(worldNear, rayDir, bboxMin, bboxMax, 0.0f, 1e20f, tnear, tfar)) {
         float3 envCol = sampleEnvironmentMap(rayDir);
         storeColorToBuf(buf, idx, envCol);
         return;
     }
+    retFlag = false;
+}
+
+__device__ void findSurfaceNormal(
+    const float* d_particles_xyz, int numParticles,
+    const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells,
+    float3 p0, float3 p1, float3* outNormal, int maxIters, unsigned int previousMaterial)
+{
+    // Ensure sensible iteration count
+    if (maxIters <= 0) maxIters = 2;
+
+    float3 left = p0;
+    float3 right = p1;
+
+    for (int i = 0; i < maxIters; ++i) {
+        float3 mid = make_float3(0.5f * (left.x + right.x), 0.5f * (left.y + right.y), 0.5f * (left.z + right.z));
+        unsigned int mm = classifyMaterialAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, mid);
+
+        if (mm == previousMaterial) {
+            left = mid;
+        }
+        else {
+            right = mid;
+        }
+    }
+
+    // compute normal at final midpoint
+    float3 finalMid = make_float3(0.5f * (left.x + right.x), 0.5f * (left.y + right.y), 0.5f * (left.z + right.z));
+    classifyMaterialAndNormalAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, finalMid, outNormal);
+}
+
+__global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
+    const float* d_particles_xyz, int numParticles,
+    float3 bboxMin, float3 bboxMax,
+    const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells) {
+
+    int px = blockIdx.x * blockDim.x + threadIdx.x;
+    int py = blockIdx.y * blockDim.y + threadIdx.y;
+    if (px >= w || py >= h) return;
+    int idx = py * w + px;
+
+
+    float tnear, tfar;
+    float3 worldNear, worldFar, rayDir;
+
+    bool retFlag;
+    setupCamera(px, py, invPV, buf, idx, worldNear, worldFar, rayDir, bboxMin, bboxMax, tnear, tfar, retFlag);
+    if (retFlag) return;
 
     // step size (kept simple)
     float dt = cudaParams.rayStepSize;
     float invDt = cudaPreCalculatedRayValues.invRayStep;
     int steps = max(1, (int)((tfar - tnear) * invDt));
 
-    // simple threshold: if density (relative to restDensity) is >= this -> semi-transparent blue contribution
-    const float waterThresholdRel = cudaParams.restDensity * 0.2f;
 
     float3 accumColor = make_float3(0.0f, 0.0f, 0.0f);
     float accumAlpha = 0.0f;
@@ -458,25 +510,49 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
     float3 pos = worldNear + rayDir * tnear;
 	float3 rayStep = rayDir * dt;
 
-	uint previousMaterial = 0; // start in air
-	uint currentMaterial = 0; // start in air
+    float3 normal = make_float3(0.0f, 1.0f, 0.0f);
+    uint previousMaterial = 0;
+	uint currentMaterial = 0; 
+
+    if(tnear < 0.01f) {
+        // starting inside the volume - classify initial material
+        previousMaterial = classifyMaterialAndNormalAny(
+            d_particles_xyz, numParticles,
+			d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells,
+            pos, &normal);
+	}
+
     // parameters for optical behavior
     const float refractiveIndexWater = 1.333f;
     const float baseF0 = 0.02f; // base reflectivity for water
     // tuned water tint (clear water is desaturated, slightly green-blue)
     const float3 waterTint = make_float3(0.02f, 0.12f, 0.18f);
 
-    for (int i = 0; i < steps; ++i) {
-		float3 normal = make_float3(0.0f, 1.0f, 0.0f);
+    for (int i = 0; i < steps + 1; ++i) {
         // sample kernel sum (particles or procedural)
-        currentMaterial = classifyMaterialAndNormalAny(
-            d_particles_xyz, numParticles,
-            d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells,
-			pos, &normal);
+        if(i == steps) {
+			currentMaterial = 0; // at end, assume air
+            boxEdgeNormal(pos, bboxMin, bboxMax, normal);
+        } else if (i == 0 && tnear > 1.0f) {
+            boxEdgeNormal(pos, bboxMin, bboxMax, normal);
+            normal = make_float3(0.0f, 1.0f, 0.0f);
+        }
+        else {
+            currentMaterial = classifyMaterialAny(
+                d_particles_xyz, numParticles,
+                d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells,
+                pos);
 
-		// case : inside water
+            if (previousMaterial != currentMaterial) {
+                findSurfaceNormal(
+                    d_particles_xyz, numParticles,
+                    d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells,
+                    pos - rayStep, pos, &normal, 3, previousMaterial);
+            }
+        }
+
         if (currentMaterial == 1) {
-            float opacity = 0.01f;
+            float opacity = 0.02f * dt;
             float oneMinusA = 1.0f - accumAlpha;
             accumColor = accumColor + waterTint * (opacity * oneMinusA);
             accumAlpha += opacity * oneMinusA;
@@ -494,28 +570,21 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
             float3 reflectDir = rayDir - 2.0f * dot(rayDir, normal) * normal;
             reflectDir = normalize(reflectDir);
 
+            float eta;
             // if entering water: air -> water
             if (previousMaterial == 0 && currentMaterial == 1) {
-                float eta = 1.0f / refractiveIndexWater;
-                float3 refracted = refractVec(rayDir, normal, eta);
-                // if total internal reflection k<0 earlier returns zero vector -> use reflection then
-                if (length(refracted) > 1e-6f) {
-                    rayDir = normalize(refracted);
-                }
-                else {
-                    rayDir = reflectDir; // fallback to reflection
-                }
+                eta = 1.0f / refractiveIndexWater;
             }
-            else if (previousMaterial == 1 && currentMaterial == 0) {
-                // exiting water: water -> air
-                float eta = refractiveIndexWater / 1.0f;
-                float3 refracted = refractVec(rayDir, normal, eta);
-                if (length(refracted) > 1e-6f) {
-                    rayDir = normalize(refracted);
-                }
-                else {
-                    rayDir = reflectDir;
-                }
+            else if (previousMaterial == 1 && currentMaterial == 0) {    // exiting water: water -> air
+                eta = refractiveIndexWater / 1.0f;
+            }
+
+            float3 refracted = refractVec(rayDir, normal, eta);
+            if (length(refracted) > 1e-6f) {
+                rayDir = normalize(refracted);
+            }
+            else {
+                rayDir = reflectDir;
             }
 
             // Add a reflection contribution at the boundary based on Fresnel term

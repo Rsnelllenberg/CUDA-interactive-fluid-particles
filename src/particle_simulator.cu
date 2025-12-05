@@ -188,7 +188,7 @@ __device__ void resolveBounderyCollisions(float deltaTime, float3& pos, float3& 
 {
     float3 worldMin = cudaParams.worldOrigin;
     float3 worldMax = cudaParams.worldOrigin + cudaParams.worldSize;
-    const float restitution = 0.9f;       // bounce damping (0..1)
+    const float restitution = 0.3f;       // bounce damping (0..1)
 
     // X axis
     if (pos.x > worldMax.x) {
@@ -292,8 +292,8 @@ __global__ void computeForcesD(float3* newVelOut, // pointer to original-order v
                     float3 dir = offsetToNeighbour / r;
 
                     // kernel derivatives
-                    float dW = density_derivative(r, h);
-                    float dnW = near_density_derivative(r, h);
+                    float dW = DensityDerivative(r, h);
+                    float dnW = NearDensityDerivative(r, h);
 
                     const float EPS = 1e-6f;
 

@@ -6,6 +6,7 @@
 
 #ifdef __CUDACC__
 extern __constant__ SimParams cudaParams;
+extern __constant__ PreCalculatedRayValues cudaPreCalculatedRayValues;
 #endif
 
 // device helper: compute grid cell from world position
@@ -49,59 +50,57 @@ __device__ inline float poly6_kernel_derivative(float r, float h)
 
 // derivative of the density kernel with respect to r (DensityDerivative)
 // d/dr (h^2 - r^2)^3 = -6 * r * (h^2 - r^2)^2
-__device__ inline float density_derivative(float r, float h)
-{
-    if (r <= 0.0f || r >= h) return 0.0f;
-    float h2 = h * h;
-    float term = h2 - r * r;
-    return -6.0f * r * term * term;
-}
+//__device__ inline float density_derivative(float r, float h)
+//{
+//    if (r <= 0.0f || r >= h) return 0.0f;
+//    float h2 = h * h;
+//    float term = h2 - r * r;
+//    return -6.0f * r * term * term;
+//}
+//
+//// derivative of the near density kernel (h - r)^3 : d/dr = -3 * (h - r)^2
+//__device__ inline float near_density_derivative(float r, float h)
+//{
+//    if (r <= 0.0f || r >= h) return 0.0f;
+//    float term = h - r;
+//    return -3.0f * term * term;
+//}
+//
+//// spiky kernel gradient magnitude (unnormalized magnitude):
+//// typical normalized spiky gradient = -45/(pi*h^6) * (h - r)^2
+//// we return the scalar coefficient to multiply the normalized direction (rVec / r).
+//__device__ inline float spiky_gradient_scalar(float r, float h)
+//{
+//    if (r <= 0.0f || r >= h) return 0.0f;
+//    const float PI_F = 3.14159265358979323846f;
+//    float coeff = -45.0f / (PI_F * powf(h, 6.0f));
+//    float term = h - r;
+//    return coeff * term * term; // will be multiplied by (rVec / r) to get vector gradient
+//}
 
-// derivative of the near density kernel (h - r)^3 : d/dr = -3 * (h - r)^2
-__device__ inline float near_density_derivative(float r, float h)
-{
-    if (r <= 0.0f || r >= h) return 0.0f;
-    float term = h - r;
-    return -3.0f * term * term;
-}
+// ------------------ Added kernels matching the SebLague lague repo (I added precalculated values) ------------------
+// These implement the exact kernel shapes and derivatives you pasted, with 3D normalization..
 
-// spiky kernel gradient magnitude (unnormalized magnitude):
-// typical normalized spiky gradient = -45/(pi*h^6) * (h - r)^2
-// we return the scalar coefficient to multiply the normalized direction (rVec / r).
-__device__ inline float spiky_gradient_scalar(float r, float h)
-{
-    if (r <= 0.0f || r >= h) return 0.0f;
-    const float PI_F = 3.14159265358979323846f;
-    float coeff = -45.0f / (PI_F * powf(h, 6.0f));
-    float term = h - r;
-    return coeff * term * term; // will be multiplied by (rVec / r) to get vector gradient
-}
-
-// ------------------ Added kernels matching the SebLague lague repo ------------------
-// These implement the exact kernel shapes and derivatives you pasted, with 3D normalization.
-// Use smoothing radius = h (commonly h = particleRadius * 2 in this project).
-
-__device__ inline float SmoothingKernelPoly6(float dst, float radius)
-{
-    const float PI_F = 3.1415926f;
-    if (dst < radius)
-    {
-        // 315 / (64 * PI * r^9)
-        float denom = 64.0f * PI_F * powf(fabsf(radius), 9.0f);
-        float scale = 315.0f / denom;
-        float v = radius * radius - dst * dst;
-        return v * v * v * scale;
-    }
-    return 0.0f;
-}
+//__device__ inline float SmoothingKernelPoly6(float dst, float radius)
+//{
+//    const float PI_F = 3.1415926f;
+//    if (dst < radius)
+//    {
+//        // 315 / (64 * PI * r^9)
+//        float denom = 64.0f * PI_F * powf(fabsf(radius), 9.0f);
+//        float scale = 315.0f / denom;
+//        float v = radius * radius - dst * dst;
+//        return v * v * v * scale;
+//    }
+//    return 0.0f;
+//}
 
 __device__ inline float SpikyKernelPow3(float dst, float radius)
 {
-    const float PI_F = 3.1415926f;
     if (dst < radius)
     {
-        // 15 / (PI * r^6)
-        float scale = 15.0f / (PI_F * powf(radius, 6.0f));
+        // use precomputed scale uploaded to cudaPreCalcRayValues
+        float scale = cudaPreCalculatedRayValues.spikyPow3Scale;
         float v = radius - dst;
         return v * v * v * scale;
     }
@@ -110,11 +109,9 @@ __device__ inline float SpikyKernelPow3(float dst, float radius)
 
 __device__ inline float SpikyKernelPow2(float dst, float radius)
 {
-    const float PI_F = 3.1415926f;
     if (dst < radius)
     {
-        // 15 / (2 * PI * r^5)
-        float scale = 15.0f / (2.0f * PI_F * powf(radius, 5.0f));
+        float scale = cudaPreCalculatedRayValues.spikyPow2Scale;
         float v = radius - dst;
         return v * v * scale;
     }
@@ -123,11 +120,9 @@ __device__ inline float SpikyKernelPow2(float dst, float radius)
 
 __device__ inline float DerivativeSpikyPow3(float dst, float radius)
 {
-    const float PI_F = 3.1415926f;
     if (dst <= radius)
     {
-        // -45 / (PI * r^6) * (h - r)^2  (negative because derivative decreases with r)
-        float scale = 45.0f / (powf(radius, 6.0f) * PI_F);
+        float scale = cudaPreCalculatedRayValues.derivativeSpikyPow3Scale;
         float v = radius - dst;
         return -v * v * scale;
     }
@@ -136,11 +131,9 @@ __device__ inline float DerivativeSpikyPow3(float dst, float radius)
 
 __device__ inline float DerivativeSpikyPow2(float dst, float radius)
 {
-    const float PI_F = 3.1415926f;
     if (dst <= radius)
     {
-        // -15 / (PI * r^5) * (h - r)
-        float scale = 15.0f / (powf(radius, 5.0f) * PI_F);
+        float scale = cudaPreCalculatedRayValues.derivativeSpikyPow2Scale;
         float v = radius - dst;
         return -v * scale;
     }

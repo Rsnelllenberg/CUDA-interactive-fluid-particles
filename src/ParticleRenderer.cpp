@@ -202,27 +202,47 @@ ParticleRenderer::ParticleRenderer(int numParticles)
 
     // material / fluid parameters
     m_params.particleMass = 1.0f;      // map rest density UI to refMass (user can adjust via setRestDensity)
-	m_params.restDensity = 2.75;    // reasonable default rest density (water)
+    m_params.restDensity = 2.75;    // reasonable default rest density (water)
     m_params.bulk_modulus = 1e3f; // reasonable default bulk modulus
     m_params.viscosity = 0.1f; // viscosity coefficient
 
     // gravity is a single float (Y-axis magnitude)
     m_params.gravity = 9.81f;
 
-	m_params.refractionIndexAir = 1;
-	m_params.refractionIndexFluid = 1.33;
+    m_params.refractionIndexAir = 1;
+    m_params.refractionIndexFluid = 1.33;
 
     // push initial params to device constant memory
     setSimParams(&m_params);
 
-	m_precalculated_ray_values.invWidth = 1.0f / float(texW_);
-	m_precalculated_ray_values.invHeight = 1.0f / float(texH_);
-	m_precalculated_ray_values.invWidthTimes2 = 2.0f * m_precalculated_ray_values.invWidth;
-	m_precalculated_ray_values.invHeightTimes2 = 2.0f * m_precalculated_ray_values.invHeight;
-	m_precalculated_ray_values.halfPixel = 0.5f;
-	m_precalculated_ray_values.invRayStep = 1.0f / fmaxf(1e-6f, m_params.rayStepSize);
-	setPrecomputedParams(&m_precalculated_ray_values);
+    // --- Precompute per-frame / per-camera values for ray kernel ---
+    m_precalculated_ray_values.invWidth = 1.0f / float(texW_);
+    m_precalculated_ray_values.invHeight = 1.0f / float(texH_);
+    m_precalculated_ray_values.invWidthTimes2 = 2.0f * m_precalculated_ray_values.invWidth;
+    m_precalculated_ray_values.invHeightTimes2 = 2.0f * m_precalculated_ray_values.invHeight;
+    m_precalculated_ray_values.halfPixel = 0.5f;
+    m_precalculated_ray_values.invRayStep = 1.0f / fmaxf(1e-6f, m_params.rayStepSize);
+
+    // Precompute kernel normalization/scales based on smoothing radius h.
+    // Note: code in helper_functions.cuh expects the smoothing radius h = particleRadius * 2.0f
+    {
+        const float EPS = 1e-6f;
+        const float PI_F = 3.1415926f;
+        float h = m_params.particleRadius * 2.0f;
+        if (h <= EPS) h = EPS; // avoid div by zero
+
+        float h5 = powf(h, 5.0f);
+        float h6 = h5 * h;
+
+        m_precalculated_ray_values.spikyPow3Scale = 15.0f / (PI_F * h6);            // 15 / (PI * h^6)
+        m_precalculated_ray_values.spikyPow2Scale = 15.0f / (2.0f * PI_F * h5);     // 15 / (2 * PI * h^5)
+        m_precalculated_ray_values.derivativeSpikyPow3Scale = 45.0f / (PI_F * h6);  // 45 / (PI * h^6)
+        m_precalculated_ray_values.derivativeSpikyPow2Scale = 15.0f / (PI_F * h5);  // 15 / (PI * h^5)
+    }
+
+    setPrecomputedParams(&m_precalculated_ray_values);
 }
+
 
 ParticleRenderer::~ParticleRenderer() {
     cleanup();
@@ -516,6 +536,24 @@ void ParticleRenderer::setParticleRadius(float particleRadius) {
     UpdateGrid(boxSize);
 
 	setSimParams(&m_params);
+
+    // Recompute and upload kernel scales because smoothing radius depends on particleRadius.
+    {
+        const float EPS = 1e-6f;
+        const float PI_F = 3.1415926f;
+        float h = m_params.particleRadius * 2.0f;
+        if (h <= EPS) h = EPS;
+
+        float h5 = powf(h, 5.0f);
+        float h6 = h5 * h;
+
+        m_precalculated_ray_values.spikyPow3Scale = 15.0f / (PI_F * h6);
+        m_precalculated_ray_values.spikyPow2Scale = 15.0f / (2.0f * PI_F * h5);
+        m_precalculated_ray_values.derivativeSpikyPow3Scale = 45.0f / (PI_F * h6);
+        m_precalculated_ray_values.derivativeSpikyPow2Scale = 15.0f / (PI_F * h5);
+    }
+
+    setPrecomputedParams(&m_precalculated_ray_values);
 }
 
 void ParticleRenderer::setGravity(float g) {

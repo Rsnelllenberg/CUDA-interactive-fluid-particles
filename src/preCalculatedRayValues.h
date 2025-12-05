@@ -18,4 +18,11 @@ struct PreCalculatedRayValues
 
     // inverse of ray step (1.0f / dt) to replace divisions when computing steps
     float invRayStep;
+
+    // Precomputed kernel scales (smoothing radius h = particleRadius * 2.0f)
+    // These avoid costly pow/div on-device; computed once on CPU and pushed to constant memory.
+    float spikyPow3Scale;            // 15.0f / (PI * h^6)
+    float spikyPow2Scale;            // 15.0f / (2 * PI * h^5)
+    float derivativeSpikyPow3Scale;  // 45.0f / (PI * h^6)
+    float derivativeSpikyPow2Scale;  // 15.0f / (PI * h^5)
 };

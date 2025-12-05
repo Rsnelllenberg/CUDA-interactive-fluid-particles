@@ -3,9 +3,18 @@
 #include "NVIDIA_classes/helper_math.h"
 #include "preCalculatedRayValues.h"
 
+
+struct Mat4 {
+	float m[16];
+};
+
 extern "C" {
     // set precomputed per-frame/device constants used by the CUDA kernel
     void setPrecomputedParams(PreCalculatedRayValues* preCalculatedRayValues);
+
+    void boxEdgeNormal(float3& pos, float3& bboxMin, float3& bboxMax, float3& normal);
+
+    void setupCamera(int px, int py, Mat4& invPV, uchar4* buf, int idx, float3& worldNear, float3& worldFar, float3& rayDir, const float3& bboxMin, const float3& bboxMax, float& tnear, float& tfar, bool& retFlag);
 
     void launchVolumeFromPBO(void* devPtr, int width, int height, const float* invPVMatrix,
         const float* d_particles_xyz, int numParticles,
