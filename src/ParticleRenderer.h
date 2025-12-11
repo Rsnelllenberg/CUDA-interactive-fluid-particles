@@ -84,8 +84,8 @@ private:
     float particleRadius_{0.1f};
 
     // particle buffer on device 
-    float4* particle_pos_buffer{nullptr};    // device allocation if uploaded from host (owns) (x,y,z,w floats)
-    float4* particle_velocity_buffer{nullptr};   // device velocities owned by renderer (x,y,z,w floats)
+    float* particle_pos_buffer{nullptr};    // device allocation if uploaded from host (owns) (x,y,z floats)
+    float* particle_velocity_buffer{nullptr};   // device velocities owned by renderer (x,y,z floats)
     int particleCount_{0};
 
     // New: SimParams and grid / sorting buffers
@@ -95,8 +95,8 @@ private:
     unsigned int* m_dGridParticleIndex_{nullptr}; // particle index for each particle
     unsigned int* m_dCellStart_{nullptr};         // index of start of each cell in sorted list
     unsigned int* m_dCellEnd_{nullptr};           // index of end of cell
-    float4* m_dSortedPos_{nullptr};                // sorted positions (x,y,z,w floats interleaved)
-    float4* m_dSortedVel_{nullptr};                // sorted velocities (x,y,z,w floats interleaved)
+    float* m_dSortedPos_{nullptr};                // sorted positions (x,y,z floats interleaved)
+    float* m_dSortedVel_{nullptr};                // sorted velocities (x,y,z floats interleaved)
     unsigned int m_numGridCells_{0};
     unsigned int m_gridAllocParticles_{0};
     unsigned int m_gridAllocCells_{0};

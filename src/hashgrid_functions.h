@@ -6,16 +6,16 @@
 // Export simulator entry points implemented in particle_simulator.cu
 extern "C" {
 
-	void calcHash(unsigned int* gridParticleHash, unsigned int* gridParticleIndex, float4* pos, int numParticles);
+	void calcHash(unsigned int* gridParticleHash, unsigned int* gridParticleIndex, float* pos, int numParticles);
 
 	void reorderDataAndFindCellStart(unsigned int* cellStart,
 		unsigned int* cellEnd,
-		float4* sortedPos,
-		float4* sortedVel,
+		float* sortedPos,
+		float* sortedVel,
 		unsigned int* gridParticleHash,
 		unsigned int* gridParticleIndex,
-		float4* oldPos,
-		float4* oldVel,
+		float* oldPos,
+		float* oldVel,
 		unsigned int numParticles,
 		unsigned int numCells);
 }

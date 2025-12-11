@@ -614,8 +614,7 @@ void ParticleRenderer::uploadParticles(const std::vector<glm::vec3>& hostPositio
         return;
     }
 
-    // allocate as float4 per particle for aligned stores
-    size_t bytes = static_cast<size_t>(particleCount_) * 4u * sizeof(float);
+    size_t bytes = static_cast<size_t>(particleCount_) * 3u * sizeof(float);
 
     cudaError_t err = cudaMalloc(&particle_pos_buffer, bytes);
     if (err != cudaSuccess) {
@@ -640,14 +639,13 @@ void ParticleRenderer::uploadParticles(const std::vector<glm::vec3>& hostPositio
         std::cerr << "cudaMemset(particle_velocity_buffer) failed: " << cudaGetErrorString(err) << "\n";
     }
 
-    // interleave into float4 array (x,y,z,w)
+    // interleave into float array (x,y,z)
     std::vector<float> tmp;
-    tmp.reserve(particleCount_ * 4);
+    tmp.reserve(particleCount_ * 3);
     for (const auto& p : hostPositions) {
         tmp.push_back(p.x);
         tmp.push_back(p.y);
         tmp.push_back(p.z);
-        tmp.push_back(0.0f); // padding/alignment
     }
 
     err = cudaMemcpy(particle_pos_buffer, tmp.data(), bytes, cudaMemcpyHostToDevice);
@@ -683,7 +681,7 @@ void ParticleRenderer::render(float dt) {
 void ParticleRenderer::particleVolumeRenderer(float3 bboxMin, float3 bboxMax)
 {
     // Determine which particle pointer to pass into CUDA: only pass if we actually have particles
-    const float4* particlesPtr = nullptr;
+    const float* particlesPtr = nullptr;
     int numParts = 0;
     if (particle_pos_buffer && particleCount_ > 0) {
         particlesPtr = particle_pos_buffer;
@@ -713,22 +711,22 @@ void ParticleRenderer::particleVolumeRenderer(float3 bboxMin, float3 bboxMax)
     // Ask CUDA to fill the mapped linear buffer (uchar4 per pixel) with volume rendering
     // Pass particle pointer and metadata (or nullptr to use procedural fallback).
     launchVolumeFromPBO(devPtr, texW_, texH_, invPVptr,
-        (const float4*)particlesPtr, numParts,
+        particlesPtr, numParts,
         bboxMin, bboxMax,
-        (const float4*)m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
+        m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
 
-    //  launchDebugDensityFromPBO(devPtr, texW_, texH_, invPVptr,
-//      particlesPtr, numParts,
-//      bboxMin, bboxMax,
-      //m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
+  //  launchDebugDensityFromPBO(devPtr, texW_, texH_, invPVptr,
+  //      particlesPtr, numParts,
+  //      bboxMin, bboxMax,
+		//m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
 
-  // Unmap PBO so GL can use it
+    // Unmap PBO so GL can use it
     cerr = cudaGraphicsUnmapResources(1, &cudaPboResource_, 0);
     if (cerr != cudaSuccess) {
         std::cerr << "cudaGraphicsUnmapResources failed: " << cudaGetErrorString(cerr) << "\n";
     }
-
 }
+
 
 void ParticleRenderer::updateParticles(float dt)
 {
@@ -857,10 +855,10 @@ bool ParticleRenderer::ensureGridBuffers(unsigned int numParticles, unsigned int
 		if (err != cudaSuccess) { std::cerr << "cudaMalloc m_dGridParticleHash_ failed: " << cudaGetErrorString(err) << "\n"; return false; }
 		err = cudaMalloc(&m_dGridParticleIndex_, sizeof(unsigned int) * (size_t)numParticles);
 		if (err != cudaSuccess) { std::cerr << "cudaMalloc m_dGridParticleIndex_ failed: " << cudaGetErrorString(err) << "\n"; return false; }
-		// sorted pos/vel: float4 per particle (aligned)
-		err = cudaMalloc(&m_dSortedPos_, sizeof(float) * 4u * (size_t)numParticles);
+		// sorted pos/vel: 3 floats per particle
+		err = cudaMalloc(&m_dSortedPos_, sizeof(float) * 3u * (size_t)numParticles);
 		if (err != cudaSuccess) { std::cerr << "cudaMalloc m_dSortedPos_ failed: " << cudaGetErrorString(err) << "\n"; return false; }
-		err = cudaMalloc(&m_dSortedVel_, sizeof(float) * 4u * (size_t)numParticles);
+		err = cudaMalloc(&m_dSortedVel_, sizeof(float) * 3u * (size_t)numParticles);
 		if (err != cudaSuccess) { std::cerr << "cudaMalloc m_dSortedVel_ failed: " << cudaGetErrorString(err) << "\n"; return false; }
 	}
 
