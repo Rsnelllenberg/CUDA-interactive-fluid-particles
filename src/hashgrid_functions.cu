@@ -35,13 +35,14 @@
 namespace cg = cooperative_groups;
 
 // Kernel: calculate grid hash per particle
-__global__ void calcHashD(unsigned int* gridParticleHash, unsigned int* gridParticleIndex, float3* pos, unsigned int numParticles)
+__global__ void calcHashD(unsigned int* gridParticleHash, unsigned int* gridParticleIndex, float4* pos, unsigned int numParticles)
 {
     unsigned int index = __umul24(blockIdx.x, blockDim.x) + threadIdx.x;
     if (index >= numParticles) return;
 
-    volatile float3 p = pos[index];
-    int3 gridPos = calcGridPos(make_float3(p.x, p.y, p.z));
+    volatile float4 p4 = pos[index];
+    float3 p = make_float3(p4.x, p4.y, p4.z);
+    int3 gridPos = calcGridPos(p);
     unsigned int hash = calcGridHash(gridPos);
 
     gridParticleHash[index] = hash;
@@ -50,8 +51,8 @@ __global__ void calcHashD(unsigned int* gridParticleHash, unsigned int* gridPart
 
 // Kernel: reorder into sorted arrays and find cell start/end
 __global__ void reorderDataAndFindCellStartD(unsigned int* cellStart, unsigned int* cellEnd,
-    float3* sortedPos, float3* sortedVel, unsigned int* gridParticleHash, unsigned int* gridParticleIndex,
-    float3* oldPos, float3* oldVel, unsigned int numParticles)
+    float4* sortedPos, float4* sortedVel, unsigned int* gridParticleHash, unsigned int* gridParticleIndex,
+    float4* oldPos, float4* oldVel, unsigned int numParticles)
 {
     cg::thread_block cta = cg::this_thread_block();
     extern __shared__ unsigned int sharedHash[]; // blockSize + 1
@@ -79,32 +80,32 @@ __global__ void reorderDataAndFindCellStartD(unsigned int* cellStart, unsigned i
         }
 
         unsigned int sortedIndex = gridParticleIndex[index];
-        float3 p = oldPos[sortedIndex];
-        float3 v = oldVel[sortedIndex];
+        float4 p4 = oldPos[sortedIndex];
+        float4 v4 = oldVel[sortedIndex];
 
-        sortedPos[index] = p;
-        sortedVel[index] = v;
+        // preserve w component (if any). Write into float4 arrays.
+        sortedPos[index] = make_float4(p4.x, p4.y, p4.z, p4.w);
+        sortedVel[index] = make_float4(v4.x, v4.y, v4.z, v4.w);
     }
 }
 
 // Host wrappers (C linkage) — call these from your application
-extern "C" void calcHash(unsigned int* gridParticleHash, unsigned int* gridParticleIndex, float* pos, int numParticles)
+extern "C" void calcHash(unsigned int* gridParticleHash, unsigned int* gridParticleIndex, float4* pos, int numParticles)
 {
     unsigned int numThreads, numBlocks;
     computeGridSize((unsigned int)numParticles, 256, numBlocks, numThreads);
-    // pos is float3*
-    calcHashD << <numBlocks, numThreads >> > ((unsigned int*)gridParticleHash, (unsigned int*)gridParticleIndex, (float3*)pos, (unsigned int)numParticles);
+    calcHashD << <numBlocks, numThreads >> > (gridParticleHash, gridParticleIndex, pos, (unsigned int)numParticles);
     getLastCudaError("calcHashD kernel");
 }
 
 extern "C" void reorderDataAndFindCellStart(unsigned int* cellStart,
     unsigned int* cellEnd,
-    float* sortedPos,
-    float* sortedVel,
+    float4* sortedPos,
+    float4* sortedVel,
     unsigned int* gridParticleHash,
     unsigned int* gridParticleIndex,
-    float* oldPos,
-    float* oldVel,
+    float4* oldPos,
+    float4* oldVel,
     unsigned int numParticles,
     unsigned int numCells)
 {
@@ -114,7 +115,7 @@ extern "C" void reorderDataAndFindCellStart(unsigned int* cellStart,
     checkCudaErrors(cudaMemset(cellStart, 0xffffffff, numCells * sizeof(unsigned int)));
     unsigned int smemSize = sizeof(unsigned int) * (numThreads + 1);
     reorderDataAndFindCellStartD << <numBlocks, numThreads, smemSize >> > (
-        cellStart, cellEnd, (float3*)sortedPos, (float3*)sortedVel,
-        gridParticleHash, gridParticleIndex, (float3*)oldPos, (float3*)oldVel, numParticles);
+        cellStart, cellEnd, sortedPos, sortedVel,
+        gridParticleHash, gridParticleIndex, oldPos, oldVel, numParticles);
     getLastCudaError("reorderDataAndFindCellStartD kernel");
 }

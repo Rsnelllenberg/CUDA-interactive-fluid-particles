@@ -65,20 +65,20 @@ struct predict_function
 
     template <typename Tuple> __device__ void operator()(Tuple t)
     {
-        // now using float3 layout
-        volatile float3 posData = thrust::get<0>(t);
-        volatile float3 velData = thrust::get<1>(t);
-        float3          pos = make_float3(posData.x, posData.y, posData.z);
-        float3          vel = make_float3(velData.x, velData.y, velData.z);
+        // now using float4 layout
+        volatile float4 posData = thrust::get<0>(t);
+        volatile float4 velData = thrust::get<1>(t);
+        float3 pos = make_float3(posData.x, posData.y, posData.z);
+        float3 vel = make_float3(velData.x, velData.y, velData.z);
 
         // apply gravity only on Y axis (gravity is a scalar in SimParams)
         vel.y += cudaParams.gravity * deltaTime;
         // integrate position
         pos += vel * deltaTime * 0.01f;
 
-        // store new position and velocity (float3)
-        thrust::get<0>(t) = make_float3(pos.x, pos.y, pos.z);
-        thrust::get<1>(t) = make_float3(vel.x, vel.y, vel.z);
+        // store new position and velocity (write back into float4 preserving w)
+        thrust::get<0>(t) = make_float4(pos.x, pos.y, pos.z, posData.w);
+        thrust::get<1>(t) = make_float4(vel.x, vel.y, vel.z, velData.w);
     }
 };
 
@@ -95,8 +95,8 @@ struct predict_to_buf_function
     template <typename Tuple> __device__ void operator()(Tuple t)
     {
         // read original position/velocity
-        volatile float3 posData = thrust::get<0>(t);
-        volatile float3 velData = thrust::get<1>(t);
+        volatile float4 posData = thrust::get<0>(t);
+        volatile float4 velData = thrust::get<1>(t);
         float3 pos = make_float3(posData.x, posData.y, posData.z);
         float3 vel = make_float3(velData.x, velData.y, velData.z);
 
@@ -106,9 +106,9 @@ struct predict_to_buf_function
         // integrate position (simple prediction step)
         pos += vel * deltaTime;
 
-        // write predicted position/velocity into outputs (float3)
-        thrust::get<2>(t) = make_float3(pos.x, pos.y, pos.z);
-        thrust::get<3>(t) = make_float3(vel.x, vel.y, vel.z);
+        // write predicted position/velocity into outputs (float4)
+        thrust::get<2>(t) = make_float4(pos.x, pos.y, pos.z, posData.w);
+        thrust::get<3>(t) = make_float4(vel.x, vel.y, vel.z, velData.w);
     }
 };
 
@@ -136,7 +136,7 @@ __device__ inline float viscosity_laplacian(float r, float h)
 // Now also atomically accumulates density sum into densitySum[0]
 __global__ void computeDensityD(float* densities,
     float* near_densities,
-    float3* predictedPos,
+    float4* predictedPos,
     uint* cellStart,
     uint* cellEnd,
     uint numParticles)
@@ -144,7 +144,7 @@ __global__ void computeDensityD(float* densities,
     uint index = __umul24(blockIdx.x, blockDim.x) + threadIdx.x;
     if (index >= numParticles) return;
 
-    float3 posi = predictedPos[index];
+    float3 posi = make_float3(predictedPos[index].x, predictedPos[index].y, predictedPos[index].z);
     float h = cudaParams.particleRadius * 2;
 	float h2 = h * h;
 
@@ -164,7 +164,7 @@ __global__ void computeDensityD(float* densities,
                 if (start == 0xffffffffu) continue;
                 uint end = cellEnd[hash];
                 for (uint j = start; j < end; ++j) {
-                    float3 posj = predictedPos[j];
+                    float3 posj = make_float3(predictedPos[j].x, predictedPos[j].y, predictedPos[j].z);
                     float3 r = posi - posj;
 					float r_len2 = dot(r, r);
 					if (h2 <= r_len2) continue;
@@ -221,10 +221,10 @@ __device__ void resolveBounderyCollisions(float deltaTime, float3& pos, float3& 
 }
 
 // Kernel: compute forces and update velocities, write back to original order (using gridParticleIndex)
-__global__ void computeForcesD(float3* newVelOut, // pointer to original-order velocities (as float3)
-    float3* newPosOut,
-    float3* sortedPos,
-    float3* sortedVel,
+__global__ void computeForcesD(float4* newVelOut, // pointer to original-order velocities (as float4)
+    float4* newPosOut,
+    float4* sortedPos,
+    float4* sortedVel,
     uint* gridParticleIndex,
     uint* cellStart,
     uint* cellEnd,
@@ -236,8 +236,8 @@ __global__ void computeForcesD(float3* newVelOut, // pointer to original-order v
     uint index = __umul24(blockIdx.x, blockDim.x) + threadIdx.x;
     if (index >= numParticles) return;
 
-    float3 pos = sortedPos[index];
-    float3 vel = sortedVel[index];
+    float3 pos = make_float3(sortedPos[index].x, sortedPos[index].y, sortedPos[index].z);
+    float3 vel = make_float3(sortedVel[index].x, sortedVel[index].y, sortedVel[index].z);
     float h = cudaParams.particleRadius * 2;
     float restDensity = cudaParams.restDensity;
     float mu = cudaParams.viscosity;
@@ -268,8 +268,8 @@ __global__ void computeForcesD(float3* newVelOut, // pointer to original-order v
                 uint end = cellEnd[hash];
                 for (uint j = start; j < end; ++j) {
                     if (j == index) continue;
-                    float3 posj = sortedPos[j];
-                    float3 velj = sortedVel[j];
+                    float3 posj = make_float3(sortedPos[j].x, sortedPos[j].y, sortedPos[j].z);
+                    float3 velj = make_float3(sortedVel[j].x, sortedVel[j].y, sortedVel[j].z);
 
                     float3 offsetToNeighbour = posj - pos; // neighbourPos - pos
                     float r = sqrtf(dot(offsetToNeighbour, offsetToNeighbour));
@@ -330,8 +330,8 @@ __global__ void computeForcesD(float3* newVelOut, // pointer to original-order v
 
     // Scatter back to original particle order
     uint originalIndex = gridParticleIndex[index];
-    newVelOut[originalIndex] = vel;
-    newPosOut[originalIndex] = pos;
+    newVelOut[originalIndex] = make_float4(vel.x, vel.y, vel.z, newVelOut[originalIndex].w);
+    newPosOut[originalIndex] = make_float4(pos.x, pos.y, pos.z, newPosOut[originalIndex].w);
 }
 
 extern "C"
@@ -357,10 +357,10 @@ extern "C"
     }
 
     //predictedPos is the actual pos buffer it currently is just the pos 
-    void simulateSPH(float* vel_buffer,
-        float* pos_buffer,
-        float* sortedPos,
-        float* sortedVel,
+    void simulateSPH(float4* vel_buffer,
+        float4* pos_buffer,
+        float4* sortedPos,
+        float4* sortedVel,
         uint* gridParticleHash,
         uint* gridParticleIndex,
         uint* cellStart,
@@ -373,29 +373,29 @@ extern "C"
 
         // 1) Predict positions/velocities into the temporary predicted buffers
         {
-            thrust::device_ptr<float3> d_orig_pos3((float3*)pos_buffer);
-            thrust::device_ptr<float3> d_orig_vel3((float3*)vel_buffer);
+            thrust::device_ptr<float4> d_orig_pos4((float4*)pos_buffer);
+            thrust::device_ptr<float4> d_orig_vel4((float4*)vel_buffer);
 
             thrust::for_each(
-                thrust::make_zip_iterator(thrust::make_tuple(d_orig_pos3, d_orig_vel3)),
-                thrust::make_zip_iterator(thrust::make_tuple(d_orig_pos3 + numParticles, d_orig_vel3 + numParticles)),
+                thrust::make_zip_iterator(thrust::make_tuple(d_orig_pos4, d_orig_vel4)),
+                thrust::make_zip_iterator(thrust::make_tuple(d_orig_pos4 + numParticles, d_orig_vel4 + numParticles)),
                 predict_function(deltaTime));
         }
 
         // 2) Build hash from predicted positions and sort
-        calcHash(gridParticleHash, gridParticleIndex, (float*)pos_buffer, static_cast<int>(numParticles));
+        calcHash(gridParticleHash, gridParticleIndex, (float4*)pos_buffer, static_cast<int>(numParticles));
         sortParticles(gridParticleHash, gridParticleIndex, numParticles);
 
         // 3) Reorder predicted data into sorted arrays and compute cellStart/cellEnd
         // Note: reorderDataAndFindCellStart will write into sortedPos/sortedVel and fill cellStart/cellEnd
         reorderDataAndFindCellStart(cellStart,
             cellEnd,
-            sortedPos,
-            sortedVel,
+            (float4*)sortedPos,
+            (float4*)sortedVel,
             gridParticleHash,
             gridParticleIndex,
-            pos_buffer,
-            vel_buffer,
+            (float4*)pos_buffer,
+            (float4*)vel_buffer,
             numParticles,
             numCells);
 
@@ -411,7 +411,7 @@ extern "C"
         {
             uint numThreads = 0, numBlocks = 0;
             computeGridSize(numParticles, 256, numBlocks, numThreads);
-            computeDensityD <<< numBlocks, numThreads >>> (d_densities, d_near_densities, (float3*)sortedPos, cellStart, cellEnd, numParticles);
+            computeDensityD <<< numBlocks, numThreads >>> (d_densities, d_near_densities, (float4*)sortedPos, cellStart, cellEnd, numParticles);
             getLastCudaError("Kernel execution failed: computeDensityD");
         }
 
@@ -419,7 +419,7 @@ extern "C"
         {
             uint numThreads = 0, numBlocks = 0;
             computeGridSize(numParticles, 256, numBlocks, numThreads);
-            computeForcesD <<< numBlocks, numThreads >>> ((float3*)vel_buffer, (float3*)pos_buffer, (float3*)sortedPos, (float3*)sortedVel,
+            computeForcesD <<< numBlocks, numThreads >>> ((float4*)vel_buffer, (float4*)pos_buffer, (float4*)sortedPos, (float4*)sortedVel,
                 gridParticleIndex, cellStart, cellEnd, d_densities, d_near_densities, numParticles, deltaTime);
             getLastCudaError("Kernel execution failed: computeForcesD");
         }

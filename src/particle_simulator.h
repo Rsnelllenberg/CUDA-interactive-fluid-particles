@@ -14,10 +14,10 @@ extern "C" {
 	void sortParticles(unsigned int* dGridParticleHash, unsigned int* dGridParticleIndex, unsigned int numParticles);
 
 	// collide now accepts deltaTime so kernels can scale neighbor contributions by the timestep
-	void simulateSPH(float* vel_buffer,
-		float* pos_buffer,
-		float* sortedPos,
-		float* sortedVel,
+	void simulateSPH(float4* vel_buffer,
+		float4* pos_buffer,
+		float4* sortedPos,
+		float4* sortedVel,
 		uint* gridParticleHash,
 		uint* gridParticleIndex,
 		uint* cellStart,
