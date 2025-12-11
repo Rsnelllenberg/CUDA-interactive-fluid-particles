@@ -16,6 +16,7 @@ find_package(CUDAToolkit REQUIRED)
 
 find_package(Stb REQUIRED)
 
+# I could not get it to work with vcpkg and find_package, so using FetchContent here.
 # Fetch ImGui (core + backends)
 include(FetchContent)
 FetchContent_Declare(
@@ -112,6 +113,10 @@ add_custom_command(TARGET CudaParticles POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         ${CMAKE_SOURCE_DIR}/shaders
         $<TARGET_FILE_DIR:CudaParticles>/shaders
+    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:CudaParticles>/resources
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        ${CMAKE_SOURCE_DIR}/resources
+        $<TARGET_FILE_DIR:CudaParticles>/resources
 )
 
 # Enable CUDA separable compilation
