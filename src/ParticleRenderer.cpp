@@ -200,10 +200,19 @@ ParticleRenderer::ParticleRenderer(int numParticles)
     m_params.numParticles = numParticles;
     m_params.maxParticlesPerCell = 64u;
 
-    // material / fluid parameters
-    m_params.restDensity = 2.75;    // reasonable default rest density (water)
-    m_params.bulk_modulus = 1e3f; // reasonable default bulk modulus
-    m_params.viscosity = 0.1f; // viscosity coefficient
+    // material / fluid parameters (now per-fluid arrays). Initialize all fluid slots to water defaults for now.
+    const float defaultDensity = 2.75f;    // reasonable default rest density (water)
+    const float defaultBulk = 1e3f;        // reasonable default bulk modulus
+    const float defaultViscosity = 0.1f;   // viscosity coefficient
+    const float defaultRefrIndex = 1.333f; // water refractive index
+
+    m_params.bulk_modulus = defaultBulk;
+
+    for (uint i = 0; i < MAX_FLUID_TYPES; ++i) {
+        m_params.particleDensity[i] = defaultDensity;
+        m_params.viscosity[i] = defaultViscosity;
+        m_params.refractionIndex[i] = defaultRefrIndex;
+    }
 
     // gravity is a single float (Y-axis magnitude)
     m_params.gravity = 9.81f;
@@ -440,6 +449,10 @@ void ParticleRenderer::cleanup() {
         cudaFree(particle_velocity_buffer);
         particle_velocity_buffer = nullptr;
     }
+    if (particle_mixture_buffer) {
+        cudaFree(particle_mixture_buffer);
+        particle_mixture_buffer = nullptr;
+    }
 
     particleCount_ = 0;
 
@@ -559,16 +572,28 @@ void ParticleRenderer::setGravity(float g) {
 }
 
 
-void ParticleRenderer::setRestDenstity(float ui_restDensity_)
-{
-	m_params.restDensity = ui_restDensity_;
-	setSimParams(&m_params);
+void ParticleRenderer::setRestDenstity(float* ui_restDensity_, int count) {
+    // Update rest density array (up to count entries)
+    for (int i = 0; i < count && i < MAX_FLUID_TYPES; ++i) {
+        m_params.particleDensity[i] = ui_restDensity_[i];
+    }
+    setSimParams(&m_params);
 }
 
-void ParticleRenderer::setViscosity(float v)
-{
-    m_params.viscosity = v;
+void ParticleRenderer::setRefractionIndex(float* ri, int count) {
+    // Update refractive index array (up to count entries)
+    for (int i = 0; i < count && i < MAX_FLUID_TYPES; ++i) {
+        m_params.refractionIndex[i] = ri[i];
+    }
     setSimParams(&m_params);
+}
+
+void ParticleRenderer::setViscosity(float* v, int count) {
+    // Update viscosity array (up to count entries)
+    for (int i = 0; i < count && i < MAX_FLUID_TYPES; ++i) {
+        m_params.viscosity[i] = v[i];
+    }
+	setSimParams(&m_params);
 }
 
 void ParticleRenderer::setBulkModulus(float k)
@@ -606,11 +631,16 @@ void ParticleRenderer::uploadParticles(const std::vector<glm::vec3>& hostPositio
         cudaFree(particle_velocity_buffer);
         particle_velocity_buffer = nullptr;
     }
+    if (particle_mixture_buffer) {
+        cudaFree(particle_mixture_buffer);
+        particle_mixture_buffer = nullptr;
+    }
 
     particleCount_ = static_cast<int>(hostPositions.size());
     if (particleCount_ == 0) {
         particle_pos_buffer = nullptr;
         particle_velocity_buffer = nullptr;
+        particle_mixture_buffer = nullptr;
         return;
     }
 
@@ -653,8 +683,10 @@ void ParticleRenderer::uploadParticles(const std::vector<glm::vec3>& hostPositio
         std::cerr << "cudaMemcpy to particle_pos_buffer failed: " << cudaGetErrorString(err) << "\n";
         cudaFree(particle_pos_buffer);
         cudaFree(particle_velocity_buffer);
+        cudaFree(particle_mixture_buffer);
         particle_pos_buffer = nullptr;
         particle_velocity_buffer = nullptr;
+        particle_mixture_buffer = nullptr;
         particleCount_ = 0;
         return;
     }

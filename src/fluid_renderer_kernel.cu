@@ -301,8 +301,8 @@ __device__ unsigned int classifyMaterialAny(
     // sample kernel sum (particles or procedural) in a single call
     float kernelSum = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, cellStart, cellEnd, numCells, pos);
 
-    // classify material by physical density vs restDensity (same convention as before)
-    float physRef = cudaParams.restDensity;
+    // classify material by physical density vs particleDensity (use index 0 for now)
+    float physRef = cudaParams.particleDensity[0];
     const float thresholdFactor = 0.5f; // tune for thickness
     unsigned int material = (physRef > 0.0f && kernelSum > physRef * thresholdFactor) ? 1u : 0u;
 
@@ -364,9 +364,9 @@ __device__ unsigned int classifyMaterialAndNormalAny(
     }
     *outNormal = normal;
 
-    // classify material by physical density vs restDensity
-    float physRef = cudaParams.restDensity;
-    const float thresholdFactor = 0.8f; // tune for thickness
+    // classify material by physical density vs particleDensity (use index 0 for now)
+    float physRef = cudaParams.particleDensity[0];
+    const float thresholdFactor = 0.5f; // tune for thickness
     unsigned int material = (physRef > 0.0f && densitySum > physRef * thresholdFactor) ? 1u : 0u;
 
     return material;
@@ -715,8 +715,8 @@ __global__ void debugKernelDensity(uchar4* buf, int w, int h, Mat4 invPV,
         // sample kernel sum (particles or procedural)
         float kernelSum = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos);
 
-        // physical density
-        float refDensity = cudaParams.restDensity;
+        // physical density (use index 0 / water for now)
+        float refDensity = cudaParams.particleDensity[0];
         float densityRel = (refDensity > 0.0f) ? (kernelSum / refDensity) : 0.0f;
 
         // track maximum encountered ratio

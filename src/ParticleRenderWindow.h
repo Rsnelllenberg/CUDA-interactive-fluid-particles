@@ -14,6 +14,7 @@
 #include <iostream>
 #include <vector>
 #include <cmath>
+#include <array>
 
 #include <chrono>
 #include <thread>
@@ -27,6 +28,8 @@ public:
 
     // Initialize window, GL, ImGui and the renderer. Returns false on failure.
     bool init();
+
+    void particleInitialization();
 
     // Run the main loop; returns the process exit code (0 by default).
     int run();
@@ -72,22 +75,25 @@ private:
     CameraState cam_;
 
     // UI-controlled parameters (copy of renderer internals we expose)
-	glm::vec3 ui_boxMin_{ -300.0f, -30.0f, -70.0f };
-	glm::vec3 ui_boxMax_{ 300.0f,  30.0f,  70.0f };
+	glm::vec3 ui_boxMin_{ -80.0f, -30.0f, -30.0f };
+	glm::vec3 ui_boxMax_{ 80.0f,  30.0f,  30.0f };
     float ui_particleRadius_{ 0.5f };
     float ui_gravity_{ 1.0f };
 
 	// Add ray step size UI value (exposed to renderer / volume renderer sampling)
     float ui_rayStepSize_{ 1.0f };
 
-	// fluid parameters
-    float ui_restDensity_{ 5.0f };
-    float ui_viscosity_{ 0.5f };
+	// fluid parameters: per-fluid arrays (compatible with SimParams arrays)
+    std::array<float, MAX_FLUID_TYPES> ui_particleDensity_{ { 5.0f, 5.0f, 5.0f, 5.0f } };
+    std::array<float, MAX_FLUID_TYPES> ui_viscosity_{ { 0.5f, 0.5f, 0.5f, 0.5f } };
+    std::array<float, MAX_FLUID_TYPES> ui_refractionIndex_{ { 1.333f, 1.333f, 1.333f, 1.333f } };
+
+	// single bulk modulus (still a global parameter)
 	float ui_bulkModulus_{ 80.0f };
 
 	// ui_simSpeed_ scales the timestep passed to the simulator (1.0 = realtime).
 // ui_maxFps_ when > 0 enforces a maximum framerate (frames per second).
-	float ui_simSpeed_ = 1.0f;
+	float ui_simSpeed_ = 0.3f;
 	int   ui_maxFps_ = 0; // 0 = unlimited
 
     // ImGui context flags / glsl version

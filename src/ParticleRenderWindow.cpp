@@ -101,6 +101,48 @@ bool ParticleRenderWindow::init() {
         return false;
     }
 
+    particleInitialization();
+
+
+    // Build initial SimParams from UI values and send to renderer.
+    uiSimParams_.worldOrigin.x = ui_boxMin_.x;
+    uiSimParams_.worldOrigin.y = ui_boxMin_.y;
+    uiSimParams_.worldOrigin.z = ui_boxMin_.z;
+
+	uiSimParams_.worldSize.x = ui_boxMax_.x - ui_boxMin_.x;
+	uiSimParams_.worldSize.y = ui_boxMax_.y - ui_boxMin_.y;
+	uiSimParams_.worldSize.z = ui_boxMax_.z - ui_boxMin_.z;
+
+    uiSimParams_.particleRadius = ui_particleRadius_;
+    uiSimParams_.gravity = ui_gravity_;
+	// copy per-fluid UI arrays into uiSimParams_ arrays
+    for (unsigned int i = 0; i < MAX_FLUID_TYPES; ++i) {
+        uiSimParams_.particleDensity[i] = ui_particleDensity_[i];
+        uiSimParams_.viscosity[i] = ui_viscosity_[i];
+        uiSimParams_.refractionIndex[i] = ui_refractionIndex_[i];
+    }
+	uiSimParams_.bulk_modulus = ui_bulkModulus_;
+
+    // push initial ray step size into SimParams and renderer
+    uiSimParams_.rayStepSize = ui_rayStepSize_;
+    renderer_.setRayStepSize(ui_rayStepSize_);
+
+	// push initial fluid params into renderer (renderer currently exposes single-fluid setters;
+	renderer_.setRestDenstity(ui_particleDensity_.data(), MAX_FLUID_TYPES);
+	renderer_.setViscosity(ui_viscosity_.data(), MAX_FLUID_TYPES);
+    renderer_.setRefractionIndex(ui_refractionIndex_.data(), MAX_FLUID_TYPES);
+
+	// push other initial params into renderer
+	renderer_.setSimulationBox(ui_boxMin_, ui_boxMax_);
+	renderer_.setParticleRadius(ui_particleRadius_);
+	renderer_.setGravity(ui_gravity_);
+    renderer_.setBulkModulus(ui_bulkModulus_);
+
+    return true;
+}
+
+void ParticleRenderWindow::particleInitialization()
+{
     // --- populate a small default particle set for immediate visual feedback ---
     if (numParticles_ > 0) {
         std::vector<glm::vec3> pts;
@@ -131,7 +173,8 @@ bool ParticleRenderWindow::init() {
                     }
                 }
             }
-        } else {
+        }
+        else {
             // spacing base is at least twice the particle radius to avoid initial overlap
             float baseSpacing = ui_particleRadius_ * 1.3f;
             if (baseSpacing <= 1e-5f) baseSpacing = 1e-5f;
@@ -160,36 +203,6 @@ bool ParticleRenderWindow::init() {
 
         renderer_.uploadParticles(pts);
     }
-
-
-    // Build initial SimParams from UI values and send to renderer.
-    uiSimParams_.worldOrigin.x = ui_boxMin_.x;
-    uiSimParams_.worldOrigin.y = ui_boxMin_.y;
-    uiSimParams_.worldOrigin.z = ui_boxMin_.z;
-
-	uiSimParams_.worldSize.x = ui_boxMax_.x - ui_boxMin_.x;
-	uiSimParams_.worldSize.y = ui_boxMax_.y - ui_boxMin_.y;
-	uiSimParams_.worldSize.z = ui_boxMax_.z - ui_boxMin_.z;
-
-    uiSimParams_.particleRadius = ui_particleRadius_;
-    uiSimParams_.gravity = ui_gravity_;
-	uiSimParams_.restDensity = ui_restDensity_;
-	uiSimParams_.viscosity = ui_viscosity_;
-	uiSimParams_.bulk_modulus = ui_bulkModulus_;
-
-    // push initial ray step size into SimParams and renderer
-    uiSimParams_.rayStepSize = ui_rayStepSize_;
-    renderer_.setRayStepSize(ui_rayStepSize_);
-
-	// push initial fluid params into renderer
-	renderer_.setRestDenstity(ui_restDensity_);
-	renderer_.setViscosity(ui_viscosity_);
-	renderer_.setSimulationBox(ui_boxMin_, ui_boxMax_);
-	renderer_.setParticleRadius(ui_particleRadius_);
-	renderer_.setGravity(ui_gravity_);
-    renderer_.setBulkModulus(ui_bulkModulus_);
-
-    return true;
 }
 
 void ParticleRenderWindow::cursorPosCallback(GLFWwindow* w, double xpos, double ypos) {
@@ -265,18 +278,63 @@ void ParticleRenderWindow::drawUI() {
         renderer_.setRayStepSize(ui_rayStepSize_);
     }
 
-    // Fluid parameters (exposed to UI)
+    // Fluid parameters (exposed to UI) - now per-fluid
     ImGui::Separator();
     ImGui::Text("Fluid parameters");
-    if (ImGui::DragFloat("Rest density", &ui_restDensity_, 0.1f, 0.01f, 1e5f, "%.3f")) {
-        if (ui_restDensity_ < 0.01f) ui_restDensity_ = 0.01f;
-        renderer_.setRestDenstity(ui_restDensity_);
+
+    // human-friendly names for types (matches comment in SimParams)
+    const char* fluidNames[MAX_FLUID_TYPES] = { "Water", "Red dye", "Oil", "Wood" };
+
+    bool densityChanged = false;
+    bool viscosityChanged = false;
+	bool refrIndexChanged = false;
+
+    for (int i = 0; i < (int)MAX_FLUID_TYPES; ++i) {
+        ImGui::PushID(i);
+        // Rest density per fluid
+        char labelDensity[64];
+        snprintf(labelDensity, sizeof(labelDensity), "Rest density (%s)", fluidNames[i]);
+        if (ImGui::DragFloat(labelDensity, &ui_particleDensity_[i], 0.1f, 0.01f, 1e5f, "%.3f")) {
+            if (ui_particleDensity_[i] < 0.01f) ui_particleDensity_[i] = 0.01f;
+            uiSimParams_.particleDensity[i] = ui_particleDensity_[i];
+            densityChanged = true;
+        }
+
+        // Viscosity per fluid
+        char labelVisc[64];
+        snprintf(labelVisc, sizeof(labelVisc), "Viscosity (%s)", fluidNames[i]);
+        if (ImGui::DragFloat(labelVisc, &ui_viscosity_[i], 0.01f, 0.0f, 10.0f, "%.3f")) {
+            if (ui_viscosity_[i] < 0.0f) ui_viscosity_[i] = 0.0f;
+            uiSimParams_.viscosity[i] = ui_viscosity_[i];
+            viscosityChanged = true;
+        }
+
+        // Refraction index per fluid (informational for now)
+        char labelRefr[64];
+        snprintf(labelRefr, sizeof(labelRefr), "Refraction (%s)", fluidNames[i]);
+        if (ImGui::InputFloat(labelRefr, &ui_refractionIndex_[i], 0.0f, 0.0f, "%.4f")) {
+            if (ui_refractionIndex_[i] < 0.0f) ui_refractionIndex_[i] = 0.0f;
+            uiSimParams_.refractionIndex[i] = ui_refractionIndex_[i];
+        }
+
+        ImGui::Separator();
+        ImGui::PopID();
     }
-    if (ImGui::DragFloat("Viscosity", &ui_viscosity_, 0.01f, 0.0f, 10.0f, "%.3f")) {
-        if (ui_viscosity_ < 0.0f) ui_viscosity_ = 0.0f;
-        renderer_.setViscosity(ui_viscosity_);
+
+    // After the loop, if any per-fluid arrays changed, push the entire arrays to the renderer
+    if (densityChanged) {
+        renderer_.setRestDenstity(ui_particleDensity_.data(), MAX_FLUID_TYPES);
     }
+    if (viscosityChanged) {
+        renderer_.setViscosity(ui_viscosity_.data(), MAX_FLUID_TYPES);
+    }
+    if (refrIndexChanged) {
+        renderer_.setRefractionIndex(ui_refractionIndex_.data(), MAX_FLUID_TYPES);
+	}
+
+    // Bulk modulus remains a single scalar
     if (ImGui::DragFloat("Bulk Modulus", &ui_bulkModulus_, 1.0f, 0.0f, 1e4f, "%.3f")) {
+        uiSimParams_.bulk_modulus = ui_bulkModulus_;
         renderer_.setBulkModulus(ui_bulkModulus_);
     }
 

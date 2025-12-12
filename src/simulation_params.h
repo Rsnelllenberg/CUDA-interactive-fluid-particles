@@ -4,6 +4,8 @@
 #include "vector_types.h"
 typedef unsigned int uint;
 
+uint const MAX_FLUID_TYPES = 4;
+
 // simulation parameters
 struct SimParams
 {
@@ -22,10 +24,15 @@ struct SimParams
     float gravity; // We only consider gravity in the y-axis for now
     float bulk_modulus;
 
-	// fluid parameters
-    float restDensity;
-    float viscosity;
-    //float refractionIndex; 
+	// Unmixable fluid types:
+    // index 0: water,
+    // index 1: red dye
+    // index 2: oil,
+    // index 3: wood (WIP solid),
+    // fluid parameters (per-fluid arrays)
+    float particleDensity[MAX_FLUID_TYPES];
+    float viscosity[MAX_FLUID_TYPES];
+    float refractionIndex[MAX_FLUID_TYPES];
 
 };
 

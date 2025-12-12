@@ -187,7 +187,7 @@ __device__ void resolveBounderyCollisions(float deltaTime, float3& pos, float3& 
 {
     float3 worldMin = cudaParams.worldOrigin;
     float3 worldMax = cudaParams.worldOrigin + cudaParams.worldSize;
-    const float restitution = 0.3f;       // bounce damping (0..1)
+    const float restitution = 0.9f;       // bounce damping (0..1)
 
     // X axis
     if (pos.x > worldMax.x) {
@@ -239,8 +239,10 @@ __global__ void computeForcesD(float3* newVelOut, // pointer to original-order v
     float3 pos = sortedPos[index];
     float3 vel = sortedVel[index];
     float h = cudaParams.particleRadius * 2;
-    float restDensity = cudaParams.restDensity;
-    float mu = cudaParams.viscosity;
+    // use water/rest density from fluid array index 0 for now
+    float restDensity = cudaParams.particleDensity[0];
+    // viscosity (use index 0/water for now)
+    float mu = cudaParams.viscosity[0];
 
     // pressure stiffness: allow runtime tuning via bulk_modulus if set (>0), otherwise default
     float pressureStiffness = (cudaParams.bulk_modulus > 0.0f) ? cudaParams.bulk_modulus : 2000.0f;

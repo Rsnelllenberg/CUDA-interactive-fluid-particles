@@ -23,9 +23,13 @@ public:
 	void setSimulationBox(const glm::vec3& boxMin, const glm::vec3& boxMax);
 	void setParticleRadius(float supportRadius);
 	void setGravity(float g);
-	void setViscosity(float v);
 	void setBulkModulus(float k);
     void setRayStepSize(float s);
+
+    void setViscosity(float* v, int count);
+	void setRestDenstity(float* ui_restDensity_, int count);
+	void setRefractionIndex(float* ri, int count);
+
 
 	// Set projection * view matrix (call every frame if the camera moves)
 	void setPV(const glm::mat4& pv);
@@ -86,6 +90,7 @@ private:
     // particle buffer on device 
     float* particle_pos_buffer{nullptr};    // device allocation if uploaded from host (owns) (x,y,z floats)
     float* particle_velocity_buffer{nullptr};   // device velocities owned by renderer (x,y,z floats)
+    float* particle_mixture_buffer{nullptr}; // per-particle float4 mixtures (x=frac type0, y=type1, z=type2, w=type3)
     int particleCount_{0};
 
     // New: SimParams and grid / sorting buffers
@@ -103,6 +108,5 @@ private:
 
 
     bool hashIsUpdated_{ false };
-public:
-    void setRestDenstity(float ui_restDensity_);
+
 };
