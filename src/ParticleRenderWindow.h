@@ -23,7 +23,8 @@
 // Uses ImGui for the parameter UI (GLFW + OpenGL3 back end).
 class ParticleRenderWindow {
 public:
-    ParticleRenderWindow(int numParticles, int winW = 1280, int winH = 720, const char* title = "CUDA Particles (3D)");
+    // numParticles argument removed: particle count is determined from the generated points.
+    ParticleRenderWindow(int winW = 1280, int winH = 720, const char* title = "CUDA Particles (3D)");
     ~ParticleRenderWindow();
 
     // Initialize window, GL, ImGui and the renderer. Returns false on failure.
@@ -61,15 +62,16 @@ private:
     static void mouseButtonCallback(GLFWwindow* w, int button, int action, int mods);
     static void scrollCallback(GLFWwindow* w, double xoff, double yoff);
 
+    // helper to create a cube of particles (fills grid inside bounds)
+    void createCube(const glm::vec3& bMin, const glm::vec3& bMax, int maxToAdd, int materialIndex, float spacing, std::vector<glm::vec3>& outPts, std::vector<std::vector<float>>& outMixtures);
+
+
 private:
-    int numParticles_;
     int winW_;
     int winH_;
     std::string title_;
 
     GLFWwindow* window_{ nullptr };
-
-    // owned renderer
     ParticleRenderer renderer_;
 
     CameraState cam_;

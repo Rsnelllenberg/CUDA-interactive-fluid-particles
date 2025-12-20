@@ -167,8 +167,7 @@ namespace {
 
 } // namespace
 
-ParticleRenderer::ParticleRenderer(int numParticles)
-    : numParticles_(numParticles)
+ParticleRenderer::ParticleRenderer()
 {
     // initialize m_params with sensible defaults so CUDA kernels / integrator have valid data
     m_params.particleRadius = particleRadius_; // keep in sync with default support radius
@@ -197,7 +196,8 @@ ParticleRenderer::ParticleRenderer(int numParticles)
     // cache number of grid cells
     m_numGridCells_ = m_params.gridSize.x * m_params.gridSize.y * m_params.gridSize.z;
 
-    m_params.numParticles = numParticles;
+    // start with zero particles; uploadParticles will set this later
+    m_params.numParticles = 0;
     m_params.maxParticlesPerCell = 64u;
 
     // material / fluid parameters (now per-fluid arrays). Initialize all fluid slots to water defaults for now.
@@ -463,6 +463,8 @@ void ParticleRenderer::cleanup() {
     if (m_dCellEnd_) { cudaFree(m_dCellEnd_); m_dCellEnd_ = nullptr; }
     if (m_dSortedPos_) { cudaFree(m_dSortedPos_); m_dSortedPos_ = nullptr; }
     if (m_dSortedVel_) { cudaFree(m_dSortedVel_); m_dSortedVel_ = nullptr; }
+	if (m_dSortedMixture_) { cudaFree(m_dSortedMixture_); m_dSortedMixture_ = nullptr; }
+
     m_gridAllocParticles_ = 0;
     m_gridAllocCells_ = 0;
 
@@ -621,7 +623,7 @@ void ParticleRenderer::setPV(const glm::mat4& pv) {
 
 
 // Clears out the current particles and uploads a new set of particles
-void ParticleRenderer::uploadParticles(const std::vector<glm::vec3>& hostPositions) {
+void ParticleRenderer::uploadParticles(const std::vector<glm::vec3>& hostPositions, const std::vector<std::vector<float>>& hostMixtures) {
     // free previous owned buffers if any
     if (particle_pos_buffer) {
         cudaFree(particle_pos_buffer);
@@ -653,6 +655,7 @@ void ParticleRenderer::uploadParticles(const std::vector<glm::vec3>& hostPositio
         particleCount_ = 0;
         return;
     }
+    
 
     // allocate velocities buffer and initialize to zero
     err = cudaMalloc(&particle_velocity_buffer, bytes);
@@ -664,9 +667,20 @@ void ParticleRenderer::uploadParticles(const std::vector<glm::vec3>& hostPositio
         particleCount_ = 0;
         return;
     }
-    err = cudaMemset(particle_velocity_buffer, 0, bytes);
+
+    // allocate per-particle mixture buffer (MAX_FLUID_TYPES floats per particle) and init to zero
+    size_t mixBytes = static_cast<size_t>(particleCount_) * static_cast<size_t>(MAX_FLUID_TYPES) * sizeof(float);
+    err = cudaMalloc(&particle_mixture_buffer, mixBytes);
     if (err != cudaSuccess) {
-        std::cerr << "cudaMemset(particle_velocity_buffer) failed: " << cudaGetErrorString(err) << "\n";
+        std::cerr << "cudaMalloc(particle_mixture_buffer) failed: " << cudaGetErrorString(err) << "\n";
+        // cleanup previous allocations and abort
+        cudaFree(particle_pos_buffer);
+        cudaFree(particle_velocity_buffer);
+        particle_pos_buffer = nullptr;
+        particle_velocity_buffer = nullptr;
+        particle_mixture_buffer = nullptr;
+        particleCount_ = 0;
+        return;
     }
 
     // interleave into float array (x,y,z)
@@ -690,6 +704,37 @@ void ParticleRenderer::uploadParticles(const std::vector<glm::vec3>& hostPositio
         particleCount_ = 0;
         return;
     }
+
+    err = cudaMemset(particle_velocity_buffer, 0, bytes);
+    if (err != cudaSuccess) {
+        std::cerr << "cudaMemset(particle_velocity_buffer) failed: " << cudaGetErrorString(err) << "\n";
+    }
+
+	// prepare mixture data
+    std::vector<float> mixTmp;
+    mixTmp.resize(static_cast<size_t>(particleCount_) * static_cast<size_t>(MAX_FLUID_TYPES), 0.0f);
+    for (size_t i = 0; i < hostMixtures.size() && i < static_cast<size_t>(particleCount_); ++i) {
+        const auto& mixVec = hostMixtures[i];
+        for (size_t j = 0; j < mixVec.size() && j < static_cast<size_t>(MAX_FLUID_TYPES); ++j) {
+            mixTmp[i * MAX_FLUID_TYPES + j] = mixVec[j];
+        }
+    }
+    err = cudaMemcpy(particle_mixture_buffer, mixTmp.data(), mixBytes, cudaMemcpyHostToDevice);
+    if (err != cudaSuccess) {
+        std::cerr << "cudaMemcpy to particle_mixture_buffer failed: " << cudaGetErrorString(err) << "\n";
+        cudaFree(particle_pos_buffer);
+        cudaFree(particle_velocity_buffer);
+        cudaFree(particle_mixture_buffer);
+        particle_pos_buffer = nullptr;
+        particle_velocity_buffer = nullptr;
+        particle_mixture_buffer = nullptr;
+        particleCount_ = 0;
+        return;
+    }
+
+    // Update SimParams with new particle count and push to device
+    m_params.numParticles = static_cast<unsigned int>(particleCount_);
+    setSimParams(&m_params);
 }
 
 
@@ -736,18 +781,22 @@ void ParticleRenderer::particleVolumeRenderer(float3 bboxMin, float3 bboxMax)
         return;
     }
 
-    // compute inverse PV and pass to CUDA (column-major)
     glm::mat4 invPV = glm::inverse(pvMatrix_);
     const float* invPVptr = glm::value_ptr(invPV);
 
     // Ask CUDA to fill the mapped linear buffer (uchar4 per pixel) with volume rendering
-    // Pass particle pointer and metadata (or nullptr to use procedural fallback).
-    launchVolumeFromPBO(devPtr, texW_, texH_, invPVptr,
-        particlesPtr, numParts,
+    materialDebugRenderer(devPtr, texW_, texH_, invPVptr,
+        numParts,
         bboxMin, bboxMax,
-        m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
+		m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_, 
+		m_dSortedMixture_);
 
-  //  launchDebugDensityFromPBO(devPtr, texW_, texH_, invPVptr,
+    //waterRenderer(devPtr, texW_, texH_, invPVptr,
+    //    particlesPtr, numParts,
+    //    bboxMin, bboxMax,
+    //    m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
+
+  //  debugRenderer(devPtr, texW_, texH_, invPVptr,
   //      particlesPtr, numParts,
   //      bboxMin, bboxMax,
 		//m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
@@ -776,8 +825,10 @@ void ParticleRenderer::updateParticles(float dt)
 			//// NOTE: collide now expects deltaTime as last parameter
 			simulateSPH(particle_velocity_buffer,
                 particle_pos_buffer,
+				particle_mixture_buffer,
                 m_dSortedPos_,
                 m_dSortedVel_,
+                m_dSortedMixture_,
                 m_dGridParticleHash_,
                 m_dGridParticleIndex_,
                 m_dCellStart_,
@@ -857,10 +908,12 @@ void ParticleRenderer::updateParticleHash()
 		m_dCellEnd_,
 		m_dSortedPos_,
 		m_dSortedVel_,
+        m_dSortedMixture_,
 		m_dGridParticleHash_,
 		m_dGridParticleIndex_,
 		particle_pos_buffer,
 		particle_velocity_buffer,
+        particle_mixture_buffer,
 		static_cast<unsigned int>(particleCount_),
 		m_numGridCells_);
 
@@ -879,6 +932,7 @@ bool ParticleRenderer::ensureGridBuffers(unsigned int numParticles, unsigned int
 	if (m_dCellEnd_) { cudaFree(m_dCellEnd_); m_dCellEnd_ = nullptr; }
 	if (m_dSortedPos_) { cudaFree(m_dSortedPos_); m_dSortedPos_ = nullptr; }
 	if (m_dSortedVel_) { cudaFree(m_dSortedVel_); m_dSortedVel_ = nullptr; }
+	if (m_dSortedMixture_) { cudaFree(m_dSortedMixture_); m_dSortedMixture_ = nullptr; }
 
 	cudaError_t err = cudaSuccess;
 
@@ -892,6 +946,8 @@ bool ParticleRenderer::ensureGridBuffers(unsigned int numParticles, unsigned int
 		if (err != cudaSuccess) { std::cerr << "cudaMalloc m_dSortedPos_ failed: " << cudaGetErrorString(err) << "\n"; return false; }
 		err = cudaMalloc(&m_dSortedVel_, sizeof(float) * 3u * (size_t)numParticles);
 		if (err != cudaSuccess) { std::cerr << "cudaMalloc m_dSortedVel_ failed: " << cudaGetErrorString(err) << "\n"; return false; }
+		err = cudaMalloc(&m_dSortedMixture_, sizeof(float) * MAX_FLUID_TYPES * (size_t)numParticles);
+		if (err != cudaSuccess) { std::cerr << "cudaMalloc m_dSortedMixture_ failed: " << cudaGetErrorString(err) << "\n"; return false; }
 	}
 
 	if (numCells > 0) {

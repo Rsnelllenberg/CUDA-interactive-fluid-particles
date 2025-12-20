@@ -361,8 +361,10 @@ extern "C"
     //predictedPos is the actual pos buffer it currently is just the pos 
     void simulateSPH(float* vel_buffer,
         float* pos_buffer,
+        float* mixture_buffer,
         float* sortedPos,
         float* sortedVel,
+        float* sortedMixture,
         uint* gridParticleHash,
         uint* gridParticleIndex,
         uint* cellStart,
@@ -390,14 +392,17 @@ extern "C"
 
         // 3) Reorder predicted data into sorted arrays and compute cellStart/cellEnd
         // Note: reorderDataAndFindCellStart will write into sortedPos/sortedVel and fill cellStart/cellEnd
+        // Provide mixture arrays if available (pos/vel array reorder uses the sortedIndex mapping)
         reorderDataAndFindCellStart(cellStart,
             cellEnd,
             sortedPos,
             sortedVel,
+            sortedMixture,
             gridParticleHash,
             gridParticleIndex,
             pos_buffer,
             vel_buffer,
+            mixture_buffer,
             numParticles,
             numCells);
 

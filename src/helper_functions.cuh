@@ -165,8 +165,8 @@ __device__ inline float NearDensityDerivative(float dst, float radius)
 extern "C" {
     __global__ void calcHashD(unsigned int* gridParticleHash, unsigned int* gridParticleIndex, float3* pos, unsigned int numParticles);
     __global__ void reorderDataAndFindCellStartD(unsigned int* cellStart, unsigned int* cellEnd,
-        float3* sortedPos, float3* sortedVel, unsigned int* gridParticleHash, unsigned int* gridParticleIndex,
-        float3* oldPos, float3* oldVel, unsigned int numParticles);
+        float3* sortedPos, float3* sortedVel, float* sortedMixture, unsigned int* gridParticleHash, unsigned int* gridParticleIndex,
+        float3* oldPos, float3* oldVel, float* oldMixture, unsigned int numParticles);
 }
 
 // Make small helpers inline to avoid multiple-definition on link

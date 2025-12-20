@@ -12,10 +12,12 @@ extern "C" {
 		unsigned int* cellEnd,
 		float* sortedPos,
 		float* sortedVel,
+        float* sortedMixture,
 		unsigned int* gridParticleHash,
 		unsigned int* gridParticleIndex,
 		float* oldPos,
 		float* oldVel,
+        float* oldMixture,
 		unsigned int numParticles,
 		unsigned int numCells);
 }

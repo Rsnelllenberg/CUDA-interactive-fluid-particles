@@ -12,15 +12,21 @@ extern "C" {
     // set precomputed per-frame/device constants used by the CUDA kernel
     void setPrecomputedParams(PreCalculatedRayValues* preCalculatedRayValues);
 
-    void launchVolumeFromPBO(void* devPtr, int width, int height, const float* invPVMatrix,
-        const float* d_particles_xyz, int numParticles,
+    void waterRenderer(void* devPtr, int width, int height, const float* invPVMatrix,
+        int numParticles,
         float3 bboxMin, float3 bboxMax,
         const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells);
 
-    void launchDebugDensityFromPBO(void* devPtr, int width, int height, const float* invPVMatrix,
-        const float* d_particles_xyz, int numParticles,
+    void debugRenderer(void* devPtr, int width, int height, const float* invPVMatrix,
+        int numParticles,
         float3 bboxMin, float3 bboxMax,
         const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells);
+
+    void materialDebugRenderer(void* devPtr, int width, int height, const float* invPVMatrix,
+        int numParticles,
+        float3 bboxMin, float3 bboxMax,
+        const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells,
+        const float* d_sortedMixture);
 
     // Set / clear device-side environment map texture objects.
     // - texObjects: pointer to host array of up to 6 cudaTextureObject_t handles (one per cube face).

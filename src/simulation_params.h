@@ -4,7 +4,7 @@
 #include "vector_types.h"
 typedef unsigned int uint;
 
-uint const MAX_FLUID_TYPES = 4;
+uint const MAX_FLUID_TYPES = 4; // preferably keep it a multiple of 4 for better memory alignment
 
 // simulation parameters
 struct SimParams

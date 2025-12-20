@@ -16,8 +16,10 @@ extern "C" {
 	// collide now accepts deltaTime so kernels can scale neighbor contributions by the timestep
 	void simulateSPH(float* vel_buffer,
 		float* pos_buffer,
+		float* mixture_buffer,
 		float* sortedPos,
 		float* sortedVel,
+        float* sortedMixture,
 		uint* gridParticleHash,
 		uint* gridParticleIndex,
 		uint* cellStart,

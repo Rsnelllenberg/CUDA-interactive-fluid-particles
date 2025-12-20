@@ -13,7 +13,7 @@ struct GLFWwindow;
 
 class ParticleRenderer {
 public:
-    explicit ParticleRenderer(int numParticles);
+    explicit ParticleRenderer();
     ~ParticleRenderer();
 
     bool init();
@@ -36,7 +36,7 @@ public:
 
 	// Provide particle positions from host (copy to device). Each element is float x,y,z.
     // This allocates (or reallocates) an internal device buffer.
-	void uploadParticles(const std::vector<glm::vec3>& hostPositions);
+	void uploadParticles(const std::vector<glm::vec3>& hostPositions, const std::vector<std::vector<float>>& hostMixtures);
     
 	// Main render call: advances simulation by dt and renders to screen
     void render(float dt);
@@ -53,8 +53,6 @@ private:
     void UpdateGrid(glm::vec3& boxSize);
 
 private:
-    int numParticles_{0};
-
     // fullscreen quad VAO/VBO
     GLuint vao_{0};
     GLuint vbo_{0};
@@ -90,7 +88,7 @@ private:
     // particle buffer on device 
     float* particle_pos_buffer{nullptr};    // device allocation if uploaded from host (owns) (x,y,z floats)
     float* particle_velocity_buffer{nullptr};   // device velocities owned by renderer (x,y,z floats)
-    float* particle_mixture_buffer{nullptr}; // per-particle float4 mixtures (x=frac type0, y=type1, z=type2, w=type3)
+	float* particle_mixture_buffer{nullptr}; // per-particle float mixtures (MAX_FLUID_TYPES floats per particle)
     int particleCount_{0};
 
     // New: SimParams and grid / sorting buffers
@@ -102,6 +100,7 @@ private:
     unsigned int* m_dCellEnd_{nullptr};           // index of end of cell
     float* m_dSortedPos_{nullptr};                // sorted positions (x,y,z floats interleaved)
     float* m_dSortedVel_{nullptr};                // sorted velocities (x,y,z floats interleaved)
+	float* m_dSortedMixture_{ nullptr };           // sorted mixture data (MAX_FLUID_TYPES floats interleaved)
     unsigned int m_numGridCells_{0};
     unsigned int m_gridAllocParticles_{0};
     unsigned int m_gridAllocCells_{0};

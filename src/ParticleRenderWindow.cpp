@@ -1,12 +1,11 @@
 #include "ParticleRenderWindow.h"
 
 
-ParticleRenderWindow::ParticleRenderWindow(int numParticles, int winW, int winH, const char* title)
-    : numParticles_(numParticles),
-      winW_(winW),
+ParticleRenderWindow::ParticleRenderWindow(int winW, int winH, const char* title)
+    : winW_(winW),
       winH_(winH),
       title_(title),
-      renderer_(numParticles) {
+      renderer_() {
 }
 
 ParticleRenderWindow::~ParticleRenderWindow() {
@@ -141,68 +140,119 @@ bool ParticleRenderWindow::init() {
     return true;
 }
 
+// Fill a grid of particles inside [bMin, bMax] up to maxToAdd.
+// Each produced particle gets a mixture vector where mixture[materialIndex]=1.0f.
+void ParticleRenderWindow::createCube(const glm::vec3& bMin,
+    const glm::vec3& bMax,
+    int maxToAdd,
+    int materialIndex,
+    float spacing,
+    std::vector<glm::vec3>& outPts,
+    std::vector<std::vector<float>>& outMixtures) {
+    if (maxToAdd <= 0) return;
+
+    // If the provided bounds are in [0,1] (per-component), treat them as
+    // normalized coordinates relative to the current simulation box
+    // (ui_boxMin_ .. ui_boxMax_). Otherwise treat them as absolute world coords
+    // (backwards compatible).
+    auto in01 = [](float v) { return v >= 0.0f && v <= 1.0f; };
+    bool minIsNorm = in01(bMin.x) && in01(bMin.y) && in01(bMin.z);
+    bool maxIsNorm = in01(bMax.x) && in01(bMax.y) && in01(bMax.z);
+
+    glm::vec3 worldMin, worldMax;
+    if (minIsNorm && maxIsNorm) {
+        glm::vec3 boxMin = ui_boxMin_;
+        glm::vec3 boxMax = ui_boxMax_;
+        glm::vec3 boxSize = boxMax - boxMin;
+        worldMin = boxMin + bMin * boxSize;
+        worldMax = boxMin + bMax * boxSize;
+    }
+    else {
+        worldMin = bMin;
+        worldMax = bMax;
+    }
+
+    // Ensure min <= max per-component (user may have inverted components)
+    glm::vec3 useMin = glm::min(worldMin, worldMax);
+    glm::vec3 useMax = glm::max(worldMin, worldMax);
+
+    glm::vec3 size = useMax - useMin;
+    int nx = std::max(1, (int)std::floor((size.x > 0.0f ? size.x : 0.0f) / spacing) + 1);
+    int ny = std::max(1, (int)std::floor((size.y > 0.0f ? size.y : 0.0f) / spacing) + 1);
+    int nz = std::max(1, (int)std::floor((size.z > 0.0f ? size.z : 0.0f) / spacing) + 1);
+
+    float stepX = (nx > 1) ? (size.x / (nx - 1)) : 0.0f;
+    float stepY = (ny > 1) ? (size.y / (ny - 1)) : 0.0f;
+    float stepZ = (nz > 1) ? (size.z / (nz - 1)) : 0.0f;
+
+    for (int z = 0; z < nz && (int)outPts.size() < maxToAdd; ++z) {
+        for (int y = 0; y < ny && (int)outPts.size() < maxToAdd; ++y) {
+            for (int x = 0; x < nx && (int)outPts.size() < maxToAdd; ++x) {
+                float px = useMin.x + x * stepX;
+                float py = useMin.y + y * stepY;
+                float pz = useMin.z + z * stepZ;
+                outPts.emplace_back(px, py, pz);
+
+                std::vector<float> mix(MAX_FLUID_TYPES, 0.0f);
+                if (materialIndex >= 0) {
+                    int idx = std::min(materialIndex, (int)MAX_FLUID_TYPES - 1);
+                    mix[idx] = 1.0f;
+                }
+                else {
+                    mix[0] = 1.0f;
+                }
+                outMixtures.push_back(std::move(mix));
+
+                if ((int)outPts.size() >= maxToAdd) return;
+            }
+        }
+    }
+}
+
 void ParticleRenderWindow::particleInitialization()
 {
-    // --- populate a small default particle set for immediate visual feedback ---
-    if (numParticles_ > 0) {
-        std::vector<glm::vec3> pts;
-        pts.reserve(numParticles_);
+    // --- populate a default particle set derived from box extents and particle radius ---
+    // particle count is determined by resolution (grid) rather than an external parameter.
+    std::vector<glm::vec3> pts;
+    std::vector<std::vector<float>> mixtures;
 
-        // Use UI box bounds and particle radius to place initial particles inside the simulation box
-        // leaving a margin equal to particle radius so particles do not start outside the box.
-        glm::vec3 innerMin = ui_boxMin_ + glm::vec3(ui_particleRadius_);
-        glm::vec3 innerMax = ui_boxMax_ - glm::vec3(ui_particleRadius_);
-        glm::vec3 innerSize = innerMax - innerMin;
+    // Use UI box bounds and particle radius to place initial particles inside the simulation box
+    // leaving a margin equal to particle radius so particles do not start outside the box.
+    glm::vec3 innerMin = ui_boxMin_ + glm::vec3(ui_particleRadius_);
+    glm::vec3 innerMax = ui_boxMax_ - glm::vec3(ui_particleRadius_);
+    glm::vec3 innerSize = innerMax - innerMin;
 
-        // If the user provided an inverted or too-small box, fall back to a small centered cluster.
-        bool validBox = (innerSize.x > 0.0f && innerSize.y > 0.0f && innerSize.z > 0.0f);
+    // spacing base is at least ~1.3 * particleRadius
+    float baseSpacing = ui_particleRadius_ * 1.3f;
+    if (baseSpacing <= 1e-5f) baseSpacing = 1e-5f;
 
-        if (!validBox) {
-            // fallback: place a small packed cube around box center
-            glm::vec3 center = (ui_boxMin_ + ui_boxMax_) * 0.5f;
-            int dim = static_cast<int>(std::ceil(std::cbrt((double)numParticles_)));
-            float extent = glm::max(0.5f, ui_particleRadius_ * 2.5f);
-            float spacing = (dim > 1) ? (2.0f * extent / (dim - 1)) : 0.0f;
-            for (int z = 0; z < dim && (int)pts.size() < numParticles_; ++z) {
-                for (int y = 0; y < dim && (int)pts.size() < numParticles_; ++y) {
-                    for (int x = 0; x < dim && (int)pts.size() < numParticles_; ++x) {
-                        float px = center.x - extent + x * spacing;
-                        float py = center.y - extent + y * spacing;
-                        float pz = center.z - extent + z * spacing;
-                        pts.emplace_back(px, py, pz);
-                    }
-                }
-            }
-        }
-        else {
-            // spacing base is at least twice the particle radius to avoid initial overlap
-            float baseSpacing = ui_particleRadius_ * 1.3f;
-            if (baseSpacing <= 1e-5f) baseSpacing = 1e-5f;
+    bool validBox = (innerSize.x > 0.0f && innerSize.y > 0.0f && innerSize.z > 0.0f);
 
-            // compute number of samples along each axis (at least 1)
-            int nx = std::max(1, (int)std::floor(innerSize.x / baseSpacing) + 1);
-            int ny = std::max(1, (int)std::floor(innerSize.y / baseSpacing) + 1);
-            int nz = std::max(1, (int)std::floor(innerSize.z / baseSpacing) + 1);
-
-            // compute actual spacing to evenly fill available inner size
-            float stepX = (nx > 1) ? (innerSize.x / (nx - 1)) : 0.0f;
-            float stepY = (ny > 1) ? (innerSize.y / (ny - 1)) : 0.0f;
-            float stepZ = (nz > 1) ? (innerSize.z / (nz - 1)) : 0.0f;
-
-            for (int z = 0; z < nz && (int)pts.size() < numParticles_; ++z) {
-                for (int y = 0; y < ny && (int)pts.size() < numParticles_; ++y) {
-                    for (int x = 0; x < nx && (int)pts.size() < numParticles_; ++x) {
-                        float px = innerMin.x + x * stepX;
-                        float py = innerMin.y + y * stepY;
-                        float pz = innerMin.z + z * stepZ;
-                        pts.emplace_back(px, py, pz);
-                    }
-                }
-            }
-        }
-
-        renderer_.uploadParticles(pts);
+    if (!validBox) {
+        // fallback: small centered packed cube. Size chosen from particle radius so count is reasonable.
+        glm::vec3 center = (ui_boxMin_ + ui_boxMax_) * 0.5f;
+        int dim = 8; // fixed small cluster (8^3 = 512)
+        float extent = glm::max(0.5f, ui_particleRadius_ * 2.5f);
+        float spacing = (dim > 1) ? (2.0f * extent / (dim - 1)) : 0.0f;
+        glm::vec3 bMin(center.x - extent, center.y - extent, center.z - extent);
+        glm::vec3 bMax(center.x + extent, center.y + extent, center.z + extent);
+        createCube(bMin, bMax, dim * dim * dim, -1, spacing, pts, mixtures);
     }
+    else {
+
+        createCube(glm::vec3{0}, glm::vec3{0.5 }, 1000000, 0, baseSpacing, pts, mixtures);
+        createCube(glm::vec3{0.5}, glm::vec3{ 1 }, 1000000, 1, baseSpacing, pts, mixtures);
+    }
+
+    // Defensive: ensure mixtures matches pts size
+    while (mixtures.size() < pts.size()) {
+        std::vector<float> m(MAX_FLUID_TYPES, 0.0f);
+        m[0] = 1.0f;
+        mixtures.push_back(std::move(m));
+    }
+
+    // Upload generated particles (particle count now derived from pts.size())
+    renderer_.uploadParticles(pts, mixtures);
 }
 
 void ParticleRenderWindow::cursorPosCallback(GLFWwindow* w, double xpos, double ypos) {

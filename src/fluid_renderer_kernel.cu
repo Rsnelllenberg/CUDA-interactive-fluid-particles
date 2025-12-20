@@ -182,17 +182,40 @@ __device__ float sampleDensityProcedural(float3 pos) {
 }
 
 // ---------------- Grid-accelerated particle density sampler ----------------
-// sorted positions are interleaved float[3 * numParticles] (x,y,z)
-__device__ float sampleDensityFromParticlesGrid(const float* d_sortedPos_xyz, const unsigned int* cellStart, const unsigned int* cellEnd, int numParticles, float3 p)
-{
-    if (!d_sortedPos_xyz || !cellStart || !cellEnd || numParticles <= 0) return 0.0f;
+
+__device__ inline void sampleFromParticlesGrid(
+    const float* d_sortedPos_xyz,
+    const unsigned int* cellStart,
+    const unsigned int* cellEnd,
+    unsigned int numCells,
+    int numParticles,
+    float3 p,
+    bool needDensity,
+    bool needGradient,
+    bool needMaterialWeights,
+    const float* d_sortedMixture,
+    float* outDensity,        // pointer to single float (optional)
+    float3* outGrad,         // pointer to float3 (optional)
+    float* outWeights        // pointer to array of length MAX_FLUID_TYPES (optional)
+) {
+    // initialize outputs
+    if (needDensity && outDensity) *outDensity = 0.0f;
+    if (needGradient && outGrad) *outGrad = make_float3(0.0f, 0.0f, 0.0f);
+    if (needMaterialWeights && outWeights) {
+#pragma unroll
+        for (int m = 0; m < MAX_FLUID_TYPES; ++m) outWeights[m] = 0.0f;
+    }
+
+    // nothing to do if no grid data
+    if (!d_sortedPos_xyz || !cellStart || !cellEnd || numCells == 0 || numParticles <= 0) {
+        return;
+    }
+
+    const float h = cudaParams.particleRadius * 2.0f;
+    const float h2 = h * h;
 
     int3 gridPos = calcGridPos(p);
-    float h = cudaParams.particleRadius * 2;
-    float h2 = h * h;
-
-    float density = 0.0f;
-
+    float totalWeights = 0.0f;
     // Loop over neighbor cells (-1..1 in each axis)
     for (int z = -1; z <= 1; ++z) {
         for (int y = -1; y <= 1; ++y) {
@@ -203,31 +226,118 @@ __device__ float sampleDensityFromParticlesGrid(const float* d_sortedPos_xyz, co
                 if (start == 0xffffffffu) continue;
                 uint end = cellEnd[hash];
                 for (uint j = start; j < end; ++j) {
+                    // read particle position
                     float px = d_sortedPos_xyz[3 * j + 0];
                     float py = d_sortedPos_xyz[3 * j + 1];
                     float pz = d_sortedPos_xyz[3 * j + 2];
-                    float3 posj = make_float3(px, py, pz);
-                    float3 r = p - posj;
-                    float r_len2 = dot(r, r);
-                    if (h2 <= r_len2) continue;
+                    float3 pj = make_float3(px, py, pz);
 
-                    float r_len = sqrtf(r_len2);
-                    density += DensityKernel(r_len, h);
+                    float3 rvec = p - pj;
+                    float r2 = dot(rvec, rvec);
+                    if (r2 >= h2) continue; // outside kernel support
+
+                    float r = sqrtf(r2);
+                    // compute kernel weight(s)
+                    float w = DensityKernel(r, h);
+                    if (needDensity && outDensity) {
+                        *outDensity += w;
+                    }
+                    if (needGradient && outGrad) {
+                        float deriv = DensityDerivative(r, h);
+                        // gradDensity accumulates rvec * derivative divides by r to normilize
+                        *outGrad = *outGrad + (rvec * deriv) / r;
+                    }
+                    if (needMaterialWeights && outWeights && d_sortedMixture) {
+						totalWeights += w;
+                        const float* mixPtr = d_sortedMixture + j * MAX_FLUID_TYPES;
+                        #pragma unroll
+                        for (int m = 0; m < MAX_FLUID_TYPES; ++m) {
+                            outWeights[m] += w * mixPtr[m];
+                        }
+                    }
                 }
             }
         }
     }
-    return density;
+    if (needMaterialWeights && outWeights) {
+        // normalize by total weight to get proper mixture proportions
+        if (totalWeights > 1e-6f) {
+            #pragma unroll
+            for (int m = 0; m < MAX_FLUID_TYPES; ++m) {
+                outWeights[m] /= totalWeights;
+            }
+        }
+    }
 }
 
-// sample density at pos using available data (wrapper used for gradient calc)
-__device__ float sampleDensityAny(const float* d_particles_xyz, int numParticles, const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells, float3 pos) {
+__device__ float sampleDensity(const float* d_sortedPos_xyz, int numParticles, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells, float3 pos) {
     if (d_sortedPos_xyz && d_cellStart && d_cellEnd && numCells > 0) {
-        return sampleDensityFromParticlesGrid(d_sortedPos_xyz, d_cellStart, d_cellEnd, numParticles, pos);
+        // call unified helper (use provided numCells)
+        float density = 0.0f;
+        sampleFromParticlesGrid(d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells,
+            numParticles, pos,
+            /*needDensity*/ true, /*needGradient*/ false, /*needMaterialWeights*/ false,
+            /*d_sortedMixture*/ nullptr,
+            &density, nullptr, nullptr);
+        return density;
     }
     else {
         return sampleDensityProcedural(pos);
     }
+}
+
+__device__ float sampleDensityAndMaterial(const float* d_sortedPos_xyz, const float* d_sortedMixture, int numParticles, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells,
+    float3 pos, float* weights) // array of length MAX_FLUID_TYPES
+{
+    float density = 0.0f;
+    if (d_sortedPos_xyz && d_cellStart && d_cellEnd && numCells > 0) {
+        sampleFromParticlesGrid(d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells,
+            numParticles, pos,
+            /*needDensity*/ true, /*needGradient*/ false, /*needMaterialWeights*/ true,
+            d_sortedMixture,
+            &density, nullptr, weights);
+    }
+    return density;
+
+}
+
+__device__ void sampleDensityAndNormal(
+    const float* d_sortedPos_xyz, int numParticles,
+    const unsigned int* cellStart, const unsigned int* cellEnd, unsigned int numCells,
+    float3 pos,
+    float* outDensity,      // optional (may be nullptr)
+    float3* outNormal)      // optional (may be nullptr)
+{
+    // compute densitySum and gradient (if particle grid available)
+    float densitySum = 0.0f;
+    float3 gradDensity = make_float3(0.0f, 0.0f, 0.0f);
+
+    if (d_sortedPos_xyz && cellStart && cellEnd && numCells > 0) {
+        // reuse unified sampling helper to compute density + gradient
+        sampleFromParticlesGrid(d_sortedPos_xyz, cellStart, cellEnd, numCells,
+            numParticles, pos,
+            /*needDensity*/ true, /*needGradient*/ true, /*needMaterialWeights*/ false,
+            /*d_sortedMixture*/ nullptr,
+            &densitySum, &gradDensity, nullptr);
+    }
+    else {
+        // fallback procedural density
+        densitySum = sampleDensityProcedural(pos);
+        gradDensity = make_float3(0.0f, 0.0f, 0.0f);
+    }
+
+    // compute normal from density gradient (points out of high-density region)
+    float3 normal;
+    float gradLen2 = dot(gradDensity, gradDensity);
+    if (gradLen2 > 1e-12f) {
+        normal = normalize(-gradDensity); // convention: outward from high-density
+    }
+    else {
+        normal = make_float3(0.0f, 1.0f, 0.0f);
+    }
+
+    if (outDensity) *outDensity = densitySum;
+    if (outNormal) *outNormal = normal;
 }
 
 // ---- Water-like volume kernel and helper device functions ----
@@ -271,12 +381,12 @@ __device__ inline void storeColorToBuf(uchar4* buf, int idx, const float3 color)
 //    float3 ppz = make_float3(pos.x, pos.y, pos.z + eps);
 //    float3 pmz = make_float3(pos.x, pos.y, pos.z - eps);
 //
-//    float dx = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppx)
-//             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmx);
-//    float dy = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppy)
-//             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmy);
-//    float dz = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppz)
-//             - sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmz);
+//    float dx = sampleDensity(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppx)
+//             - sampleDensity(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmx);
+//    float dy = sampleDensity(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppy)
+//             - sampleDensity(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmy);
+//    float dz = sampleDensity(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, ppz)
+//             - sampleDensity(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pmz);
 //
 //    float3 grad = make_float3(dx, dy, dz) * (0.5f / eps);
 //
@@ -292,86 +402,6 @@ __device__ inline void storeColorToBuf(uchar4* buf, int idx, const float3 color)
 //}
 
 
-// Slightly more efficient than combined classifyMaterialAndNormalAny if only material ID is needed
-__device__ unsigned int classifyMaterialAny(
-    const float* d_particles_xyz, int numParticles,
-    const float* d_sortedPos_xyz, const unsigned int* cellStart, const unsigned int* cellEnd, unsigned int numCells,
-    float3 pos)
-{
-    // sample kernel sum (particles or procedural) in a single call
-    float kernelSum = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, cellStart, cellEnd, numCells, pos);
-
-    // classify material by physical density vs particleDensity (use index 0 for now)
-    float physRef = cudaParams.particleDensity[0];
-    const float thresholdFactor = 0.5f; // tune for thickness
-    unsigned int material = (physRef > 0.0f && kernelSum > physRef * thresholdFactor) ? 1u : 0u;
-
-    return material;
-}
-
-// density and gradient direction calculations share much of the calculations, so do both at the same time
-__device__ unsigned int classifyMaterialAndNormalAny(
-    const float* d_particles_xyz, int numParticles,
-    const float* d_sortedPos_xyz, const unsigned int* cellStart, const unsigned int* cellEnd, unsigned int numCells,
-    float3 pos, float3* outNormal)
-{
-    // use the same support as SPH code
-    const float h = cudaParams.particleRadius * 2.0f;
-    const float h2 = h * h;
-
-    float densitySum = 0.0f;
-    float3 gradDensity = make_float3(0.0f, 0.0f, 0.0f);
-
-    // grid-accelerated neighbor search
-    if (d_sortedPos_xyz && cellStart && cellEnd && numCells > 0) {
-        int3 gridPos = calcGridPos(pos);
-
-        for (int z = -1; z <= 1; ++z) {
-            for (int y = -1; y <= 1; ++y) {
-                for (int x = -1; x <= 1; ++x) {
-                    int3 neighborCell = make_int3(gridPos.x + x, gridPos.y + y, gridPos.z + z);
-                    uint hash = calcGridHash(neighborCell);
-                    uint start = cellStart[hash];
-                    if (start == 0xffffffffu) continue;
-                    uint end = cellEnd[hash];
-                    for (uint j = start; j < end; ++j) {
-                        float px = d_sortedPos_xyz[3 * j + 0];
-                        float py = d_sortedPos_xyz[3 * j + 1];
-                        float pz = d_sortedPos_xyz[3 * j + 2];
-                        float3 pj = make_float3(px, py, pz);
-
-                        float3 rvec = pos - pj;                // vector from particle -> sample point
-                        float r2 = dot(rvec, rvec);
-                        if (r2 >= h2) continue;               // outside kernel support
-
-                        // density contribution (use r^2 kernel that avoids powf/sqrt)
-                        float w = DensityKernel(r2, h); // cheap polynomial in r2
-                        densitySum += w;
-
-                        gradDensity += rvec * DensityDerivative(r2,h);
-                    }
-                }
-            }
-        }
-    }
-    // compute normal from density gradient (points out of high-density region), always write outNormal
-    float3 normal;
-    float gradLen2 = dot(gradDensity, gradDensity);
-    if (gradLen2 > 1e-12f) {
-        normal = normalize(-gradDensity); // keep same convention as computeVolumeNormalAny
-    } else {
-        normal = make_float3(0.0f, 1.0f, 0.0f);
-    }
-    *outNormal = normal;
-
-    // classify material by physical density vs particleDensity (use index 0 for now)
-    float physRef = cudaParams.particleDensity[0];
-    const float thresholdFactor = 0.5f; // tune for thickness
-    unsigned int material = (physRef > 0.0f && densitySum > physRef * thresholdFactor) ? 1u : 0u;
-
-    return material;
-}
-
 // Ensure normal points opposite to the ray direction (i.e. roughly facing the camera)
 __device__ inline void orientNormalOppositeRay(float3& normal, const float3& rayDir)
 {
@@ -379,6 +409,37 @@ __device__ inline void orientNormalOppositeRay(float3& normal, const float3& ray
     float d = dot(normal, rayDir);
     if (d > 0.0f) {
         normal = make_float3(-normal.x, -normal.y, -normal.z);
+    }
+}
+
+// Old meant of single material classification based on density threshold
+__device__ uint getMaterialFromDensity(float density)
+{
+    return (density > cudaParams.particleDensity[0] * 0.5f) ? 1u : 0u; // TODO replacy with classifyMaterial if multiple materials
+}
+
+// Map material index -> debug color
+__device__ inline float3 mapMaterialToColor(unsigned int matIdx)
+{
+    // Provide a distinct color per material index; extend as needed.
+    switch (matIdx) {
+    case 0: return make_float3(0.9f, 0.08f, 0.08f); // background / air (dark)
+    case 1: return make_float3(0.02f, 0.12f, 0.8f);  // blue (water)
+    case 2: return make_float3(0.09f, 0.05f, 0.05f);  // red
+    case 3: return make_float3(0.05f, 0.8f, 0.05f);  // green
+    case 4: return make_float3(0.95f, 0.85f, 0.05f); // yellow
+    case 5: return make_float3(0.8f, 0.05f, 0.8f);   // magenta
+    case 6: return make_float3(0.05f, 0.8f, 0.8f);   // cyan
+    case 7: return make_float3(0.95f, 0.5f, 0.1f);   // orange
+    default:
+        // fallback: generate color from index hash
+    {
+        unsigned int h = matIdx * 1664525u + 1013904223u;
+        float r = ((h >> 0) & 0xFF) / 255.0f;
+        float g = ((h >> 8) & 0xFF) / 255.0f;
+        float b = ((h >> 16) & 0xFF) / 255.0f;
+        return make_float3(r, g, b);
+    }
     }
 }
 
@@ -481,8 +542,8 @@ __device__ void setupCamera(int px, int py, Mat4& invPV, uchar4* buf, int idx, f
 }
 
 __device__ void findSurfaceNormal(
-    const float* d_particles_xyz, int numParticles,
-    const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells,
+    const float* d_sortedPos_xyz, int numParticles,
+    const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells,
     float3 p0, float3 p1, float3* outNormal, int maxIters, unsigned int previousMaterial)
 {
     // Ensure sensible iteration count
@@ -493,7 +554,8 @@ __device__ void findSurfaceNormal(
 
     for (int i = 0; i < maxIters; ++i) {
         float3 mid = make_float3(0.5f * (left.x + right.x), 0.5f * (left.y + right.y), 0.5f * (left.z + right.z));
-        unsigned int mm = classifyMaterialAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, mid);
+        float density = sampleDensity(d_sortedPos_xyz, numParticles, d_cellStart, d_cellEnd, numCells, mid);
+		uint mm = getMaterialFromDensity(density);
 
         if (mm == previousMaterial) {
             left = mid;
@@ -505,11 +567,12 @@ __device__ void findSurfaceNormal(
 
     // compute normal at final midpoint
     float3 finalMid = make_float3(0.5f * (left.x + right.x), 0.5f * (left.y + right.y), 0.5f * (left.z + right.z));
-    classifyMaterialAndNormalAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, finalMid, outNormal);
+    float dummyDensity = 0.0f;
+    sampleDensityAndNormal(d_sortedPos_xyz, numParticles, d_cellStart, d_cellEnd, numCells, finalMid, &dummyDensity, outNormal);
 }
 
 __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
-    const float* d_particles_xyz, int numParticles,
+    int numParticles,
     float3 bboxMin, float3 bboxMax,
     const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells) {
 
@@ -544,10 +607,7 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
 
     if(tnear < 0.01f) {
         // starting inside the volume - classify initial material
-        previousMaterial = classifyMaterialAny(
-            d_particles_xyz, numParticles,
-			d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells,
-            pos);
+        previousMaterial = getMaterialFromDensity(sampleDensity(d_sortedPos_xyz, numParticles, d_cellStart, d_cellEnd, numCells, pos));
 	}
 
     // parameters for optical behavior
@@ -563,24 +623,21 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
             boxEdgeNormal(pos, bboxMin, bboxMax, normal);
             orientNormalOppositeRay(normal, rayDir);
         } else if (i == 0 && tnear > 1.0f) {
-            currentMaterial = classifyMaterialAny(
-                d_particles_xyz, numParticles,
-                d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells,
-                pos);
+            currentMaterial = getMaterialFromDensity(sampleDensity(d_sortedPos_xyz, numParticles,
+                d_cellStart, d_cellEnd, numCells,
+                pos));
 
             boxEdgeNormal(pos, bboxMin, bboxMax, normal);
             orientNormalOppositeRay(normal, rayDir);
         }
         else {
-            currentMaterial = classifyMaterialAny(
-                d_particles_xyz, numParticles,
-                d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells,
-                pos);
+            currentMaterial = getMaterialFromDensity(sampleDensity(d_sortedPos_xyz, numParticles,
+                d_cellStart, d_cellEnd, numCells,
+                pos));
 
             if (previousMaterial != currentMaterial) {
-                findSurfaceNormal(
-                    d_particles_xyz, numParticles,
-                    d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells,
+                findSurfaceNormal( d_sortedPos_xyz, numParticles,
+                    d_cellStart, d_cellEnd, numCells,
                     pos - rayStep, pos, &normal, 3, previousMaterial);
             }
         }
@@ -647,73 +704,45 @@ __global__ void volumeKernelWater(uchar4* buf, int w, int h, Mat4 invPV,
     storeColorToBuf(buf, idx, finalCol);
 }
 
-
 // ---------------- Debug density visualization kernel ----------------
 // Visualizes the density field:
 // - densities lower than rest density -> blue
 // - densities close to rest density -> white
 // - densities above rest density -> red
 __global__ void debugKernelDensity(uchar4* buf, int w, int h, Mat4 invPV,
-    const float* d_particles_xyz, int numParticles,
+    int numParticles,
     float3 bboxMin, float3 bboxMax,
     const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells)
 {
-    int px = blockIdx.x * blockDim.x + threadIdx.x;
+ int px = blockIdx.x * blockDim.x + threadIdx.x;
     int py = blockIdx.y * blockDim.y + threadIdx.y;
     if (px >= w || py >= h) return;
     int idx = py * w + px;
 
-    // compute NDC coordinates (center of pixel)
-    float ndcX = ((px + cudaPreCalculatedRayValues.halfPixel) * cudaPreCalculatedRayValues.invWidthTimes2) - 1.0f;
-    float ndcY = 1.0f - ((py + cudaPreCalculatedRayValues.halfPixel) * cudaPreCalculatedRayValues.invHeightTimes2);
 
-    // compute world-space positions for near and far plane
-    float4 clipNear = make_float4(ndcX, ndcY, -1.0f, 1.0f);
-    float4 clipFar = make_float4(ndcX, ndcY, 1.0f, 1.0f);
-
-    float4 worldNear4 = mulMat4Vec4(invPV, clipNear);
-    float4 worldFar4 = mulMat4Vec4(invPV, clipFar);
-    if (fabsf(worldNear4.w) < 1e-6f || fabsf(worldFar4.w) < 1e-6f) {
-        // no valid ray -> black
-        buf[idx] = make_uchar4(0, 0, 0, 255);
-        return;
-    }
-    float invWn = 1.0f / worldNear4.w;
-    float invWf = 1.0f / worldFar4.w;
-    float4 wn = worldNear4 * invWn;
-    float4 wf = worldFar4 * invWf;
-    float3 worldNear = make_float3(wn.x, wn.y, wn.z);
-    float3 worldFar = make_float3(wf.x, wf.y, wf.z);
-
-    float3 rayDir = worldFar - worldNear;
-    float rayLen = length(rayDir);
-    if (rayLen < 1e-6f) {
-        buf[idx] = make_uchar4(0, 0, 0, 255);
-        return;
-    }
-    rayDir = normalize(rayDir);
-
-    // intersect with provided bbox
     float tnear, tfar;
-    if (!rayBoxIntersect(worldNear, rayDir, bboxMin, bboxMax, 0.0f, 1e20f, tnear, tfar)) {
-        // outside volume -> black
-        buf[idx] = make_uchar4(0, 0, 0, 255);
-        return;
-    }
+    float3 worldNear, worldFar, rayDir;
 
-    // step along ray and compute maximum density ratio encountered
+    bool retFlag;
+    setupCamera(px, py, invPV, buf, idx, worldNear, worldFar, rayDir, bboxMin, bboxMax, tnear, tfar, retFlag);
+    if (retFlag) return;
+
+    // step size (kept simple)
     float dt = cudaParams.rayStepSize;
     float invDt = cudaPreCalculatedRayValues.invRayStep;
     int steps = max(1, (int)((tfar - tnear) * invDt));
-    float t = tnear;
+
+
+    float3 accumColor = make_float3(0.0f, 0.0f, 0.0f);
+    float accumAlpha = 0.0f;
+
+    float3 pos = worldNear + rayDir * tnear;
+	float3 rayStep = rayDir * dt;
 
     float maxDensityRel = 0.0f;
     for (int i = 0; i < steps; ++i) {
-        float sampleT = t + 0.5f * dt;
-        float3 pos = worldNear + rayDir * sampleT;
-
         // sample kernel sum (particles or procedural)
-        float kernelSum = sampleDensityAny(d_particles_xyz, numParticles, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, pos);
+        float kernelSum = sampleDensity(d_sortedPos_xyz, numParticles, d_cellStart, d_cellEnd, numCells, pos);
 
         // physical density (use index 0 / water for now)
         float refDensity = cudaParams.particleDensity[0];
@@ -722,7 +751,7 @@ __global__ void debugKernelDensity(uchar4* buf, int w, int h, Mat4 invPV,
         // track maximum encountered ratio
         if (densityRel > maxDensityRel) maxDensityRel = densityRel;
 
-        t += dt;
+		pos += rayStep;
     }
 
     // Map maxDensityRel to color:
@@ -750,6 +779,87 @@ __global__ void debugKernelDensity(uchar4* buf, int w, int h, Mat4 invPV,
     buf[idx] = make_uchar4(rr, gg, bb, 255);
 }
 
+// Ray-marching debug kernel that assigns per-sample material via particle mixtures (if available)
+// and renders the dominant material color along the ray using simple alpha compositing.
+__global__ void debugKernelMaterial(uchar4* buf, int w, int h, Mat4 invPV,
+    int numParticles,
+    float3 bboxMin, float3 bboxMax,
+    const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells,
+    const float* d_sortedMixture)
+{
+    int px = blockIdx.x * blockDim.x + threadIdx.x;
+    int py = blockIdx.y * blockDim.y + threadIdx.y;
+    if (px >= w || py >= h) return;
+    int idx = py * w + px;
+
+
+    float tnear, tfar;
+    float3 worldNear, worldFar, rayDir;
+
+    bool retFlag;
+    setupCamera(px, py, invPV, buf, idx, worldNear, worldFar, rayDir, bboxMin, bboxMax, tnear, tfar, retFlag);
+    if (retFlag) return;
+
+    // step size (kept simple)
+    float dt = cudaParams.rayStepSize;
+    float invDt = cudaPreCalculatedRayValues.invRayStep;
+    int steps = max(1, (int)((tfar - tnear) * invDt));
+
+
+    float3 accumColor = make_float3(0.0f, 0.0f, 0.0f);
+    float accumAlpha = 0.0f;
+
+    float3 pos = worldNear + rayDir * tnear;
+    float3 rayStep = rayDir * dt;
+
+    for (int i = 0; i < steps; ++i) {
+        unsigned int finalMat = 0;
+
+		float3 matColor = make_float3(0.0f, 0.0f, 0.0f);
+        if (d_sortedMixture && d_sortedPos_xyz && d_cellStart && d_cellEnd && numCells > 0 && numParticles > 0) {
+            // Use unified helper to compute per-material weighted contributions
+            float weights[MAX_FLUID_TYPES];
+            #pragma unroll
+            for (int m = 0; m < MAX_FLUID_TYPES; ++m) weights[m] = 0.0f;
+            
+            // sampleDensityAndMaterial returns density; weights[] are populated with per-material contributions
+            float density = sampleDensityAndMaterial( 
+                d_sortedPos_xyz, d_sortedMixture,
+                numParticles,
+                d_cellStart, d_cellEnd, numCells,
+                pos, weights);
+
+            // pick dominant material from weights (use max weight)
+            float maxW = 0.0f;
+            int argMax = 0;
+            for (int m = 0; m < MAX_FLUID_TYPES; ++m) {
+                if (weights[m] > maxW) { maxW = weights[m]; argMax = m; }
+                matColor = matColor + weights[m] * mapMaterialToColor(m);
+            }
+            finalMat = (unsigned int)argMax;
+
+            // use a small threshold on maxW to decide whether the sample contributes opacity
+            float weightThreshold = 1e-5f;
+            float sampleAlpha = (maxW > weightThreshold) ? (0.02f * dt) : 0.0f;
+
+            float oneMinusA = 1.0f - accumAlpha;
+            accumColor = accumColor + matColor * (sampleAlpha * oneMinusA);
+            accumAlpha += sampleAlpha * oneMinusA;
+            if (accumAlpha >= 0.995f) break;
+        } else {
+            // no particle mixture data -> nothing to do this sample
+        }
+
+		pos += rayStep;
+    }
+
+    // composite over environment color sampled along ray direction
+    float3 envCol = sampleEnvironmentMap(rayDir);
+    float oneMinusAccum = 1.0f - accumAlpha;
+    float3 finalCol = accumColor + envCol * oneMinusAccum;
+    storeColorToBuf(buf, idx, finalCol);
+}
+
 
 extern "C" {
 
@@ -758,9 +868,39 @@ extern "C" {
         checkCudaErrors(cudaMemcpyToSymbol(cudaPreCalculatedRayValues, preCalculatedRayValues, sizeof(PreCalculatedRayValues)));
 	}
 
+    void materialDebugRenderer(void* devPtr, int width, int height, const float* invPVMatrix,
+        int numParticles,
+        float3 bboxMin, float3 bboxMax,
+        const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells,
+        const float* d_sortedMixture)
+    {
+        if (!devPtr || width <= 0 || height <= 0 || !invPVMatrix) return;
 
-    void launchVolumeFromPBO(void* devPtr, int width, int height, const float* invPVMatrix,
-        const float* d_particles_xyz, int numParticles,
+        Mat4 invPV;
+        memcpy(invPV.m, invPVMatrix, sizeof(invPV.m));
+
+        uchar4* d_buf = reinterpret_cast<uchar4*>(devPtr);
+
+        // launch 2D kernel over pixels: block (16x16) is a good default for image work
+        dim3 block(16, 16);
+        dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
+
+        debugKernelMaterial << <grid, block >> > (d_buf, width, height, invPV, numParticles, bboxMin, bboxMax, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells, d_sortedMixture);
+
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            fprintf(stderr, "debugKernelMaterial launch error: %s\n", cudaGetErrorString(err));
+        }
+
+        err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) {
+            fprintf(stderr, "cudaDeviceSynchronize error: %s\n", cudaGetErrorString(err));
+        }
+    }
+
+	// render volume into PBO
+    void waterRenderer(void* devPtr, int width, int height, const float* invPVMatrix,
+        int numParticles,
         float3 bboxMin, float3 bboxMax,
         const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells) {
         if (!devPtr || width <= 0 || height <= 0 || !invPVMatrix) return;
@@ -774,7 +914,7 @@ extern "C" {
         dim3 block(16, 16);
         dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
 
-        volumeKernelWater << <grid, block >> > (d_buf, width, height, invPV, d_particles_xyz, numParticles, bboxMin, bboxMax, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells);
+        volumeKernelWater << <grid, block >> > (d_buf, width, height, invPV, numParticles, bboxMin, bboxMax, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells);
 
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) {
@@ -787,9 +927,9 @@ extern "C" {
         }
     }
 
-    // New launcher for the debug density kernel
-    void launchDebugDensityFromPBO(void* devPtr, int width, int height, const float* invPVMatrix,
-        const float* d_particles_xyz, int numParticles,
+    // render volume into PBO
+    void debugRenderer(void* devPtr, int width, int height, const float* invPVMatrix,
+        int numParticles,
         float3 bboxMin, float3 bboxMax,
         const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells) {
         if (!devPtr || width <= 0 || height <= 0 || !invPVMatrix) return;
@@ -803,7 +943,7 @@ extern "C" {
         dim3 block(16, 16);
         dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
 
-        debugKernelDensity << <grid, block >> > (d_buf, width, height, invPV, d_particles_xyz, numParticles, bboxMin, bboxMax, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells);
+        debugKernelDensity << <grid, block >> > (d_buf, width, height, invPV, numParticles, bboxMin, bboxMax, d_sortedPos_xyz, d_cellStart, d_cellEnd, numCells);
 
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) {

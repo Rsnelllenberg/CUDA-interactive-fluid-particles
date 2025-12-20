@@ -50,8 +50,8 @@ __global__ void calcHashD(unsigned int* gridParticleHash, unsigned int* gridPart
 
 // Kernel: reorder into sorted arrays and find cell start/end
 __global__ void reorderDataAndFindCellStartD(unsigned int* cellStart, unsigned int* cellEnd,
-    float3* sortedPos, float3* sortedVel, unsigned int* gridParticleHash, unsigned int* gridParticleIndex,
-    float3* oldPos, float3* oldVel, unsigned int numParticles)
+    float3* sortedPos, float3* sortedVel, float* sortedMixture, unsigned int* gridParticleHash, unsigned int* gridParticleIndex,
+    float3* oldPos, float3* oldVel, float* oldMixture, unsigned int numParticles)
 {
     cg::thread_block cta = cg::this_thread_block();
     extern __shared__ unsigned int sharedHash[]; // blockSize + 1
@@ -84,6 +84,12 @@ __global__ void reorderDataAndFindCellStartD(unsigned int* cellStart, unsigned i
 
         sortedPos[index] = p;
         sortedVel[index] = v;
+        uint fluidsAmount = MAX_FLUID_TYPES;
+
+        for(int c = 0; c < fluidsAmount; c++) {
+            float m = oldMixture[fluidsAmount * sortedIndex + c];
+            sortedMixture[fluidsAmount * index + c] = m;
+		}
     }
 }
 
@@ -101,10 +107,12 @@ extern "C" void reorderDataAndFindCellStart(unsigned int* cellStart,
     unsigned int* cellEnd,
     float* sortedPos,
     float* sortedVel,
+	float* sortedMixture,
     unsigned int* gridParticleHash,
     unsigned int* gridParticleIndex,
     float* oldPos,
     float* oldVel,
+	float* oldMixture,
     unsigned int numParticles,
     unsigned int numCells)
 {
@@ -114,7 +122,7 @@ extern "C" void reorderDataAndFindCellStart(unsigned int* cellStart,
     checkCudaErrors(cudaMemset(cellStart, 0xffffffff, numCells * sizeof(unsigned int)));
     unsigned int smemSize = sizeof(unsigned int) * (numThreads + 1);
     reorderDataAndFindCellStartD << <numBlocks, numThreads, smemSize >> > (
-        cellStart, cellEnd, (float3*)sortedPos, (float3*)sortedVel,
-        gridParticleHash, gridParticleIndex, (float3*)oldPos, (float3*)oldVel, numParticles);
+        cellStart, cellEnd, (float3*)sortedPos, (float3*)sortedVel, sortedMixture,
+        gridParticleHash, gridParticleIndex, (float3*)oldPos, (float3*)oldVel, oldMixture, numParticles);
     getLastCudaError("reorderDataAndFindCellStartD kernel");
 }
