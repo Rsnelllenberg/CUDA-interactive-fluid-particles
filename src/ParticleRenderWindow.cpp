@@ -115,7 +115,7 @@ bool ParticleRenderWindow::init() {
     uiSimParams_.particleRadius = ui_particleRadius_;
     uiSimParams_.gravity = ui_gravity_;
 	// copy per-fluid UI arrays into uiSimParams_ arrays
-    for (unsigned int i = 0; i < MAX_FLUID_TYPES; ++i) {
+    for (unsigned int i = 0; i < NUM_MATERIAL_TYPES; ++i) {
         uiSimParams_.particleDensity[i] = ui_particleDensity_[i];
         uiSimParams_.viscosity[i] = ui_viscosity_[i];
         uiSimParams_.refractionIndex[i] = ui_refractionIndex_[i];
@@ -127,9 +127,9 @@ bool ParticleRenderWindow::init() {
     renderer_.setRayStepSize(ui_rayStepSize_);
 
 	// push initial fluid params into renderer (renderer currently exposes single-fluid setters;
-	renderer_.setRestDenstity(ui_particleDensity_.data(), MAX_FLUID_TYPES);
-	renderer_.setViscosity(ui_viscosity_.data(), MAX_FLUID_TYPES);
-    renderer_.setRefractionIndex(ui_refractionIndex_.data(), MAX_FLUID_TYPES);
+	renderer_.setRestDenstity(ui_particleDensity_.data(), NUM_MATERIAL_TYPES);
+	renderer_.setViscosity(ui_viscosity_.data(), NUM_MATERIAL_TYPES);
+    renderer_.setRefractionIndex(ui_refractionIndex_.data(), NUM_MATERIAL_TYPES);
 
 	// push other initial params into renderer
 	renderer_.setSimulationBox(ui_boxMin_, ui_boxMax_);
@@ -193,9 +193,9 @@ void ParticleRenderWindow::createCube(const glm::vec3& bMin,
                 float pz = useMin.z + z * stepZ;
                 outPts.emplace_back(px, py, pz);
 
-                std::vector<float> mix(MAX_FLUID_TYPES, 0.0f);
+                std::vector<float> mix(NUM_MATERIAL_TYPES, 0.0f);
                 if (materialIndex >= 0) {
-                    int idx = std::min(materialIndex, (int)MAX_FLUID_TYPES - 1);
+                    int idx = std::min(materialIndex, (int)NUM_MATERIAL_TYPES - 1);
                     mix[idx] = 1.0f;
                 }
                 else {
@@ -246,7 +246,7 @@ void ParticleRenderWindow::particleInitialization()
 
     // Defensive: ensure mixtures matches pts size
     while (mixtures.size() < pts.size()) {
-        std::vector<float> m(MAX_FLUID_TYPES, 0.0f);
+        std::vector<float> m(NUM_MATERIAL_TYPES, 0.0f);
         m[0] = 1.0f;
         mixtures.push_back(std::move(m));
     }
@@ -333,13 +333,13 @@ void ParticleRenderWindow::drawUI() {
     ImGui::Text("Fluid parameters");
 
     // human-friendly names for types (matches comment in SimParams)
-    const char* fluidNames[MAX_FLUID_TYPES] = { "Water", "Red dye", "Oil", "Wood" };
+    const char* fluidNames[NUM_MATERIAL_TYPES] = { "Water", "Red dye", "Oil", "Wood" };
 
     bool densityChanged = false;
     bool viscosityChanged = false;
 	bool refrIndexChanged = false;
 
-    for (int i = 0; i < (int)MAX_FLUID_TYPES; ++i) {
+    for (int i = 0; i < (int)NUM_MATERIAL_TYPES; ++i) {
         ImGui::PushID(i);
         // Rest density per fluid
         char labelDensity[64];
@@ -373,13 +373,13 @@ void ParticleRenderWindow::drawUI() {
 
     // After the loop, if any per-fluid arrays changed, push the entire arrays to the renderer
     if (densityChanged) {
-        renderer_.setRestDenstity(ui_particleDensity_.data(), MAX_FLUID_TYPES);
+        renderer_.setRestDenstity(ui_particleDensity_.data(), NUM_MATERIAL_TYPES);
     }
     if (viscosityChanged) {
-        renderer_.setViscosity(ui_viscosity_.data(), MAX_FLUID_TYPES);
+        renderer_.setViscosity(ui_viscosity_.data(), NUM_MATERIAL_TYPES);
     }
     if (refrIndexChanged) {
-        renderer_.setRefractionIndex(ui_refractionIndex_.data(), MAX_FLUID_TYPES);
+        renderer_.setRefractionIndex(ui_refractionIndex_.data(), NUM_MATERIAL_TYPES);
 	}
 
     // Bulk modulus remains a single scalar

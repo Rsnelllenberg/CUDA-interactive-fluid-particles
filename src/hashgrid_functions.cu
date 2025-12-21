@@ -84,7 +84,7 @@ __global__ void reorderDataAndFindCellStartD(unsigned int* cellStart, unsigned i
 
         sortedPos[index] = p;
         sortedVel[index] = v;
-        uint fluidsAmount = MAX_FLUID_TYPES;
+        uint fluidsAmount = NUM_MATERIAL_TYPES;
 
         for(int c = 0; c < fluidsAmount; c++) {
             float m = oldMixture[fluidsAmount * sortedIndex + c];

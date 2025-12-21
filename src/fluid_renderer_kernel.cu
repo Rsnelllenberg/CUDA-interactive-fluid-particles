@@ -196,14 +196,14 @@ __device__ inline void sampleFromParticlesGrid(
     const float* d_sortedMixture,
     float* outDensity,        // pointer to single float (optional)
     float3* outGrad,         // pointer to float3 (optional)
-    float* outWeights        // pointer to array of length MAX_FLUID_TYPES (optional)
+    float* outWeights        // pointer to array of length NUM_MATERIAL_TYPES (optional)
 ) {
     // initialize outputs
     if (needDensity && outDensity) *outDensity = 0.0f;
     if (needGradient && outGrad) *outGrad = make_float3(0.0f, 0.0f, 0.0f);
     if (needMaterialWeights && outWeights) {
 #pragma unroll
-        for (int m = 0; m < MAX_FLUID_TYPES; ++m) outWeights[m] = 0.0f;
+        for (int m = 0; m < NUM_MATERIAL_TYPES; ++m) outWeights[m] = 0.0f;
     }
 
     // nothing to do if no grid data
@@ -249,9 +249,9 @@ __device__ inline void sampleFromParticlesGrid(
                     }
                     if (needMaterialWeights && outWeights && d_sortedMixture) {
 						totalWeights += w;
-                        const float* mixPtr = d_sortedMixture + j * MAX_FLUID_TYPES;
+                        const float* mixPtr = d_sortedMixture + j * NUM_MATERIAL_TYPES;
                         #pragma unroll
-                        for (int m = 0; m < MAX_FLUID_TYPES; ++m) {
+                        for (int m = 0; m < NUM_MATERIAL_TYPES; ++m) {
                             outWeights[m] += w * mixPtr[m];
                         }
                     }
@@ -263,7 +263,7 @@ __device__ inline void sampleFromParticlesGrid(
         // normalize by total weight to get proper mixture proportions
         if (totalWeights > 1e-6f) {
             #pragma unroll
-            for (int m = 0; m < MAX_FLUID_TYPES; ++m) {
+            for (int m = 0; m < NUM_MATERIAL_TYPES; ++m) {
                 outWeights[m] /= totalWeights;
             }
         }
@@ -287,7 +287,7 @@ __device__ float sampleDensity(const float* d_sortedPos_xyz, int numParticles, c
 }
 
 __device__ float sampleDensityAndMaterial(const float* d_sortedPos_xyz, const float* d_sortedMixture, int numParticles, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells,
-    float3 pos, float* weights) // array of length MAX_FLUID_TYPES
+    float3 pos, float* weights) // array of length NUM_MATERIAL_TYPES
 {
     float density = 0.0f;
     if (d_sortedPos_xyz && d_cellStart && d_cellEnd && numCells > 0) {
@@ -830,9 +830,9 @@ __global__ void debugKernelMaterial(uchar4* buf, int w, int h, Mat4 invPV,
 		float3 matColor = make_float3(0.0f, 0.0f, 0.0f);
         if (d_sortedMixture && d_sortedPos_xyz && d_cellStart && d_cellEnd && numCells > 0 && numParticles > 0) {
             // Use unified helper to compute per-material weighted contributions
-            float weights[MAX_FLUID_TYPES];
+            float weights[NUM_MATERIAL_TYPES];
             #pragma unroll
-            for (int m = 0; m < MAX_FLUID_TYPES; ++m) weights[m] = 0.0f;
+            for (int m = 0; m < NUM_MATERIAL_TYPES; ++m) weights[m] = 0.0f;
             
             // sampleDensityAndMaterial returns density; weights[] are populated with per-material contributions
             float density = sampleDensityAndMaterial( 
@@ -844,7 +844,7 @@ __global__ void debugKernelMaterial(uchar4* buf, int w, int h, Mat4 invPV,
             // pick dominant material from weights (use max weight)
             float maxW = 0.0f;
             int argMax = 0;
-            for (int m = 0; m < MAX_FLUID_TYPES; ++m) {
+            for (int m = 0; m < NUM_MATERIAL_TYPES; ++m) {
                 if (weights[m] > maxW) { maxW = weights[m]; argMax = m; }
                 matColor = matColor + weights[m] * mapMaterialToColor(m);
             }

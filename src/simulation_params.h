@@ -4,7 +4,7 @@
 #include "vector_types.h"
 typedef unsigned int uint;
 
-uint const MAX_FLUID_TYPES = 4; // preferably keep it a multiple of 4 for better memory alignment
+uint const NUM_MATERIAL_TYPES = 4; // preferably keep it a multiple of 4 for better memory alignment
 
 // simulation parameters
 struct SimParams
@@ -30,9 +30,21 @@ struct SimParams
     // index 2: oil,
     // index 3: wood (WIP solid),
     // fluid parameters (per-fluid arrays)
-    float particleDensity[MAX_FLUID_TYPES];
-    float viscosity[MAX_FLUID_TYPES];
-    float refractionIndex[MAX_FLUID_TYPES];
+    float particleDensity[NUM_MATERIAL_TYPES];
+    float viscosity[NUM_MATERIAL_TYPES];
+    float refractionIndex[NUM_MATERIAL_TYPES];
+
+    // Phase miscibility
+    bool miscible[NUM_MATERIAL_TYPES];
+
+    // Mixture model constants
+    float Cm;      // separation constant
+    float Dm;      // diffusion constant
+
+    // Stability helpers
+    float maxDriftSpeed;
+    float minVolumeFraction;
+
 
 };
 

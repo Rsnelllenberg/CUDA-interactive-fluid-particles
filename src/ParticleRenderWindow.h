@@ -86,9 +86,9 @@ private:
     float ui_rayStepSize_{ 1.0f };
 
 	// fluid parameters: per-fluid arrays (compatible with SimParams arrays)
-    std::array<float, MAX_FLUID_TYPES> ui_particleDensity_{ { 5.0f, 5.0f, 5.0f, 5.0f } };
-    std::array<float, MAX_FLUID_TYPES> ui_viscosity_{ { 0.5f, 0.5f, 0.5f, 0.5f } };
-    std::array<float, MAX_FLUID_TYPES> ui_refractionIndex_{ { 1.333f, 1.333f, 1.333f, 1.333f } };
+    std::array<float, NUM_MATERIAL_TYPES> ui_particleDensity_{ { 5.0f, 5.0f, 5.0f, 5.0f } };
+    std::array<float, NUM_MATERIAL_TYPES> ui_viscosity_{ { 0.5f, 0.5f, 0.5f, 0.5f } };
+    std::array<float, NUM_MATERIAL_TYPES> ui_refractionIndex_{ { 1.333f, 1.333f, 1.333f, 1.333f } };
 
 	// single bulk modulus (still a global parameter)
 	float ui_bulkModulus_{ 80.0f };

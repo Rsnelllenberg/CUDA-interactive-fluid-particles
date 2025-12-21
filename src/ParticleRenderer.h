@@ -88,7 +88,7 @@ private:
     // particle buffer on device 
     float* particle_pos_buffer{nullptr};    // device allocation if uploaded from host (owns) (x,y,z floats)
     float* particle_velocity_buffer{nullptr};   // device velocities owned by renderer (x,y,z floats)
-	float* particle_mixture_buffer{nullptr}; // per-particle float mixtures (MAX_FLUID_TYPES floats per particle)
+	float* particle_mixture_buffer{nullptr}; // per-particle float mixtures (NUM_MATERIAL_TYPES floats per particle)
     int particleCount_{0};
 
     // New: SimParams and grid / sorting buffers
@@ -100,7 +100,7 @@ private:
     unsigned int* m_dCellEnd_{nullptr};           // index of end of cell
     float* m_dSortedPos_{nullptr};                // sorted positions (x,y,z floats interleaved)
     float* m_dSortedVel_{nullptr};                // sorted velocities (x,y,z floats interleaved)
-	float* m_dSortedMixture_{ nullptr };           // sorted mixture data (MAX_FLUID_TYPES floats interleaved)
+	float* m_dSortedMixture_{ nullptr };           // sorted mixture data (NUM_MATERIAL_TYPES floats interleaved)
     unsigned int m_numGridCells_{0};
     unsigned int m_gridAllocParticles_{0};
     unsigned int m_gridAllocCells_{0};

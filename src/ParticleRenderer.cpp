@@ -172,6 +172,9 @@ ParticleRenderer::ParticleRenderer()
     // initialize m_params with sensible defaults so CUDA kernels / integrator have valid data
     m_params.particleRadius = particleRadius_; // keep in sync with default support radius
 
+    // Raymarch step size (was previously uninitialized but is used for invRayStep)
+    m_params.rayStepSize = 1.0f;
+
     // compute grid size from simulation box and support radius
     glm::vec3 boxSize = gridBoxMax_ - gridBoxMin_;
     // use cell size = 2 * particleRadius_, then round up to next power of two for each dimension
@@ -200,22 +203,46 @@ ParticleRenderer::ParticleRenderer()
     m_params.numParticles = 0;
     m_params.maxParticlesPerCell = 64u;
 
-    // material / fluid parameters (now per-fluid arrays). Initialize all fluid slots to water defaults for now.
-    const float defaultDensity = 2.75f;    // reasonable default rest density (water)
-    const float defaultBulk = 1e3f;        // reasonable default bulk modulus
-    const float defaultViscosity = 0.1f;   // viscosity coefficient
-    const float defaultRefrIndex = 1.333f; // water refractive index
+    // ---- Fluid / material parameters (4 hard-coded types as documented) ----
+    // index 0: water, 1: red dye, 2: oil, 3: wood (WIP solid)
 
-    m_params.bulk_modulus = defaultBulk;
+    // densities (relative scale used by your solver; tune as needed)
+    m_params.particleDensity[0] = 2.75f; // water
+    m_params.particleDensity[1] = 2.75f; // red dye (same base density => acts like colored water)
+    m_params.particleDensity[2] = 2.20f; // oil (lighter)
+    m_params.particleDensity[3] = 7.50f; // wood/solid placeholder (heavier)
 
-    for (uint i = 0; i < MAX_FLUID_TYPES; ++i) {
-        m_params.particleDensity[i] = defaultDensity;
-        m_params.viscosity[i] = defaultViscosity;
-        m_params.refractionIndex[i] = defaultRefrIndex;
-    }
+    // viscosity
+    m_params.viscosity[0] = 0.10f; // water
+    m_params.viscosity[1] = 0.15f; // dye (slightly thicker)
+    m_params.viscosity[2] = 0.35f; // oil (thicker)
+    m_params.viscosity[3] = 5.00f; // wood/solid placeholder (very high)
+
+    // refraction index
+    m_params.refractionIndex[0] = 1.333f; // water
+    m_params.refractionIndex[1] = 1.333f; // dye (render as water for now)
+    m_params.refractionIndex[2] = 1.470f; // oil (typical ~1.46-1.48)
+    m_params.refractionIndex[3] = 1.530f; // wood/solid placeholder
+
+    // Phase miscibility (single flag per phase type; interpreted as "this phase participates in mixing")
+    m_params.miscible[0] = true;  // water
+    m_params.miscible[1] = true;  // dye (mixes with water)
+    m_params.miscible[2] = false; // oil (immiscible)
+    m_params.miscible[3] = false; // wood/solid
+
+    // bulk modulus (shared)
+    m_params.bulk_modulus = 1e3f;
+
+    // Mixture model constants (conservative defaults; adjust from UI later)
+    m_params.Cm = 0.25f;  // separation strength
+    m_params.Dm = 0.02f;  // diffusion strength
+
+    // Stability helpers (safe defaults)
+    m_params.maxDriftSpeed = 2.0f;      // clamp drift to reduce blowups
+    m_params.minVolumeFraction = 1e-3f; // avoid division by ~0 in mixture math
 
     // gravity is a single float (Y-axis magnitude)
-    m_params.gravity = 9.81f;
+    m_params.gravity = 1.0f;
 
     // push initial params to device constant memory
     setSimParams(&m_params);
@@ -576,7 +603,7 @@ void ParticleRenderer::setGravity(float g) {
 
 void ParticleRenderer::setRestDenstity(float* ui_restDensity_, int count) {
     // Update rest density array (up to count entries)
-    for (int i = 0; i < count && i < MAX_FLUID_TYPES; ++i) {
+    for (int i = 0; i < count && i < NUM_MATERIAL_TYPES; ++i) {
         m_params.particleDensity[i] = ui_restDensity_[i];
     }
     setSimParams(&m_params);
@@ -584,7 +611,7 @@ void ParticleRenderer::setRestDenstity(float* ui_restDensity_, int count) {
 
 void ParticleRenderer::setRefractionIndex(float* ri, int count) {
     // Update refractive index array (up to count entries)
-    for (int i = 0; i < count && i < MAX_FLUID_TYPES; ++i) {
+    for (int i = 0; i < count && i < NUM_MATERIAL_TYPES; ++i) {
         m_params.refractionIndex[i] = ri[i];
     }
     setSimParams(&m_params);
@@ -592,7 +619,7 @@ void ParticleRenderer::setRefractionIndex(float* ri, int count) {
 
 void ParticleRenderer::setViscosity(float* v, int count) {
     // Update viscosity array (up to count entries)
-    for (int i = 0; i < count && i < MAX_FLUID_TYPES; ++i) {
+    for (int i = 0; i < count && i < NUM_MATERIAL_TYPES; ++i) {
         m_params.viscosity[i] = v[i];
     }
 	setSimParams(&m_params);
@@ -668,8 +695,8 @@ void ParticleRenderer::uploadParticles(const std::vector<glm::vec3>& hostPositio
         return;
     }
 
-    // allocate per-particle mixture buffer (MAX_FLUID_TYPES floats per particle) and init to zero
-    size_t mixBytes = static_cast<size_t>(particleCount_) * static_cast<size_t>(MAX_FLUID_TYPES) * sizeof(float);
+    // allocate per-particle mixture buffer (NUM_MATERIAL_TYPES floats per particle) and init to zero
+    size_t mixBytes = static_cast<size_t>(particleCount_) * static_cast<size_t>(NUM_MATERIAL_TYPES) * sizeof(float);
     err = cudaMalloc(&particle_mixture_buffer, mixBytes);
     if (err != cudaSuccess) {
         std::cerr << "cudaMalloc(particle_mixture_buffer) failed: " << cudaGetErrorString(err) << "\n";
@@ -713,11 +740,11 @@ void ParticleRenderer::uploadParticles(const std::vector<glm::vec3>& hostPositio
 
 	// prepare mixture data
     std::vector<float> mixTmp;
-    mixTmp.resize(static_cast<size_t>(particleCount_) * static_cast<size_t>(MAX_FLUID_TYPES), 0.0f);
+    mixTmp.resize(static_cast<size_t>(particleCount_) * static_cast<size_t>(NUM_MATERIAL_TYPES), 0.0f);
     for (size_t i = 0; i < hostMixtures.size() && i < static_cast<size_t>(particleCount_); ++i) {
         const auto& mixVec = hostMixtures[i];
-        for (size_t j = 0; j < mixVec.size() && j < static_cast<size_t>(MAX_FLUID_TYPES); ++j) {
-            mixTmp[i * MAX_FLUID_TYPES + j] = mixVec[j];
+        for (size_t j = 0; j < mixVec.size() && j < static_cast<size_t>(NUM_MATERIAL_TYPES); ++j) {
+            mixTmp[i * NUM_MATERIAL_TYPES + j] = mixVec[j];
         }
     }
     err = cudaMemcpy(particle_mixture_buffer, mixTmp.data(), mixBytes, cudaMemcpyHostToDevice);
@@ -786,21 +813,21 @@ void ParticleRenderer::particleVolumeRenderer(float3 bboxMin, float3 bboxMax)
     const float* invPVptr = glm::value_ptr(invPV);
 
     // Ask CUDA to fill the mapped linear buffer (uchar4 per pixel) with volume rendering
-  //  materialDebugRenderer(devPtr, texW_, texH_, invPVptr,
-  //      numParts,
-  //      bboxMin, bboxMax,
-		//m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_, 
-		//m_dSortedMixture_);
+    materialDebugRenderer(devPtr, texW_, texH_, invPVptr,
+        numParts,
+        bboxMin, bboxMax,
+		m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_, 
+		m_dSortedMixture_);
 
     //waterRenderer(devPtr, texW_, texH_, invPVptr,
     //    numParts,
     //    bboxMin, bboxMax,
     //    m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
 
-    debugRenderer(devPtr, texW_, texH_, invPVptr,
-        numParts,
-        bboxMin, bboxMax,
-		m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
+  //  debugRenderer(devPtr, texW_, texH_, invPVptr,
+  //      numParts,
+  //      bboxMin, bboxMax,
+		//m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
 
     // Unmap PBO so GL can use it
     cerr = cudaGraphicsUnmapResources(1, &cudaPboResource_, 0);
@@ -947,7 +974,7 @@ bool ParticleRenderer::ensureGridBuffers(unsigned int numParticles, unsigned int
 		if (err != cudaSuccess) { std::cerr << "cudaMalloc m_dSortedPos_ failed: " << cudaGetErrorString(err) << "\n"; return false; }
 		err = cudaMalloc(&m_dSortedVel_, sizeof(float) * 3u * (size_t)numParticles);
 		if (err != cudaSuccess) { std::cerr << "cudaMalloc m_dSortedVel_ failed: " << cudaGetErrorString(err) << "\n"; return false; }
-		err = cudaMalloc(&m_dSortedMixture_, sizeof(float) * MAX_FLUID_TYPES * (size_t)numParticles);
+		err = cudaMalloc(&m_dSortedMixture_, sizeof(float) * NUM_MATERIAL_TYPES * (size_t)numParticles);
 		if (err != cudaSuccess) { std::cerr << "cudaMalloc m_dSortedMixture_ failed: " << cudaGetErrorString(err) << "\n"; return false; }
 	}
 
