@@ -714,11 +714,10 @@ __global__ void debugKernelDensity(uchar4* buf, int w, int h, Mat4 invPV,
     float3 bboxMin, float3 bboxMax,
     const float* d_sortedPos_xyz, const unsigned int* d_cellStart, const unsigned int* d_cellEnd, unsigned int numCells)
 {
- int px = blockIdx.x * blockDim.x + threadIdx.x;
+    int px = blockIdx.x * blockDim.x + threadIdx.x;
     int py = blockIdx.y * blockDim.y + threadIdx.y;
     if (px >= w || py >= h) return;
     int idx = py * w + px;
-
 
     float tnear, tfar;
     float3 worldNear, worldFar, rayDir;
@@ -727,55 +726,68 @@ __global__ void debugKernelDensity(uchar4* buf, int w, int h, Mat4 invPV,
     setupCamera(px, py, invPV, buf, idx, worldNear, worldFar, rayDir, bboxMin, bboxMax, tnear, tfar, retFlag);
     if (retFlag) return;
 
-    // step size (kept simple)
+    // step size
     float dt = cudaParams.rayStepSize;
     float invDt = cudaPreCalculatedRayValues.invRayStep;
     int steps = max(1, (int)((tfar - tnear) * invDt));
-
 
     float3 accumColor = make_float3(0.0f, 0.0f, 0.0f);
     float accumAlpha = 0.0f;
 
     float3 pos = worldNear + rayDir * tnear;
-	float3 rayStep = rayDir * dt;
+    float3 rayStep = rayDir * dt;
 
-    float maxDensityRel = 0.0f;
-    for (int i = 0; i < steps; ++i) {
-        // sample kernel sum (particles or procedural)
-        float kernelSum = sampleDensity(d_sortedPos_xyz, numParticles, d_cellStart, d_cellEnd, numCells, pos);
-
-        // physical density (use index 0 / water for now)
-        float refDensity = cudaParams.particleDensity[0];
-        float densityRel = (refDensity > 0.0f) ? (kernelSum / refDensity) : 0.0f;
-
-        // track maximum encountered ratio
-        if (densityRel > maxDensityRel) maxDensityRel = densityRel;
-
-		pos += rayStep;
-    }
-
-    // Map maxDensityRel to color:
-    //  - [0,1] -> blue -> white
-    //  - [1,2+] -> white -> red (clamp above 2)
+    // Color ramp anchors
     const float3 blue = make_float3(0.0f, 0.0f, 1.0f);
     const float3 white = make_float3(1.0f, 1.0f, 1.0f);
     const float3 red = make_float3(1.0f, 0.0f, 0.0f);
 
-    float3 color;
-    if (maxDensityRel <= 1.0f) {
-        float tcol = fminf(fmaxf(maxDensityRel, 0.0f), 1.0f);
-        // lerp(blue, white, tcol)
-        color = blue * (1.0f - tcol) + white * tcol;
-    }
-    else {
-        // map [1, 2] -> [white, red]
-        float tcol = fminf(fmaxf((maxDensityRel - 1.0f) / 1.0f, 0.0f), 1.0f);
-        color = white * (1.0f - tcol) + red * tcol;
+    // physical density (use index 0 / water for now)
+    const float refDensity = cudaParams.particleDensity[0];
+    const float invRefDensity = (refDensity > 1e-12f) ? (1.0f / refDensity) : 0.0f;
+
+    for (int i = 0; i < steps; ++i) {
+        float kernelSum = sampleDensity(d_sortedPos_xyz, numParticles, d_cellStart, d_cellEnd, numCells, pos);
+        float densityRel = kernelSum * invRefDensity;
+        float sampleAlpha = 0.1f * dt;
+        // Map densityRel to color:
+        //  - [0,1] -> blue -> white
+        //  - [1,2+] -> white -> red (clamp above 2)
+        float3 sampleColor;
+        if (densityRel <= 1.0f) {
+            float tcol = fminf(fmaxf(densityRel, 0.0f), 1.0f);
+            sampleColor = blue * (1.0f - tcol) + white * tcol;
+            if(kernelSum <= 1e-12f) {
+                sampleAlpha = 0.0f;
+			}
+        }
+        else {
+            float tcol = fminf(fmaxf(densityRel - 1.0f, 0.0f), 1.0f); // (densityRel-1)/1
+            sampleColor = white * (1.0f - tcol) + red * tcol;
+            sampleAlpha = 0.02f * dt;
+        }
+
+        // Accumulative compositing (front-to-back)
+        // Use density to drive opacity; tuned for visibility.
+        
+
+        float oneMinusA = 1.0f - accumAlpha;
+        accumColor = accumColor + sampleColor * (sampleAlpha * oneMinusA);
+        accumAlpha += sampleAlpha * oneMinusA;
+
+        if (accumAlpha >= 0.995f) break;
+
+        pos += rayStep;
     }
 
-    unsigned char rr = (unsigned char)(clamp(color.x, 0.0f, 1.0f) * 255.0f);
-    unsigned char gg = (unsigned char)(clamp(color.y, 0.0f, 1.0f) * 255.0f);
-    unsigned char bb = (unsigned char)(clamp(color.z, 0.0f, 1.0f) * 255.0f);
+    // Composite over environment map
+    float3 envCol = sampleEnvironmentMap(rayDir);
+    float oneMinusAccum = 1.0f - accumAlpha;
+    float3 finalCol = accumColor + envCol * oneMinusAccum;
+
+    unsigned char rr = (unsigned char)(clamp(finalCol.x, 0.0f, 1.0f) * 255.0f);
+    unsigned char gg = (unsigned char)(clamp(finalCol.y, 0.0f, 1.0f) * 255.0f);
+    unsigned char bb = (unsigned char)(clamp(finalCol.z, 0.0f, 1.0f) * 255.0f);
     buf[idx] = make_uchar4(rr, gg, bb, 255);
 }
 

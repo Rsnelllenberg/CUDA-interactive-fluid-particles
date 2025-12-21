@@ -1,32 +1,3 @@
-/* Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- *  * Redistributions of source code must retain the above copyright
- *    notice, this list of conditions and the following disclaimer.
- *  * Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
- *  * Neither the name of NVIDIA CORPORATION nor the names of its
- *    contributors may be used to endorse or promote products derived
- *    from this software without specific prior written permission.
- *
- * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
- * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
- * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
- * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
- * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
- * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
- * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
- * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
- * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
- * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- */
-
-// This file is based on the NVIDIA particle system demo but has been modified.
-
 #include <cooperative_groups.h>
 #include <math.h>
 #include <stdio.h>
@@ -46,8 +17,6 @@
 #include "thrust/for_each.h"
 #include "thrust/iterator/zip_iterator.h"
 #include "thrust/sort.h"
-
-namespace cg = cooperative_groups;
 
 #include "particle_simulator.h"
 #include "math_constants.h"
@@ -79,36 +48,6 @@ struct predict_function
         // store new position and velocity (float3)
         thrust::get<0>(t) = make_float3(pos.x, pos.y, pos.z);
         thrust::get<1>(t) = make_float3(vel.x, vel.y, vel.z);
-    }
-};
-
-struct predict_to_buf_function
-{
-    float deltaTime;
-
-    __host__ __device__ predict_to_buf_function(float delta_time)
-        : deltaTime(delta_time)
-    {
-    }
-
-    // Tuple: (origPos, origVel, outPredPos, outPredVel)
-    template <typename Tuple> __device__ void operator()(Tuple t)
-    {
-        // read original position/velocity
-        volatile float3 posData = thrust::get<0>(t);
-        volatile float3 velData = thrust::get<1>(t);
-        float3 pos = make_float3(posData.x, posData.y, posData.z);
-        float3 vel = make_float3(velData.x, velData.y, velData.z);
-
-        // apply gravity only on Y axis
-        vel.y += cudaParams.gravity * deltaTime;
-
-        // integrate position (simple prediction step)
-        pos += vel * deltaTime;
-
-        // write predicted position/velocity into outputs (float3)
-        thrust::get<2>(t) = make_float3(pos.x, pos.y, pos.z);
-        thrust::get<3>(t) = make_float3(vel.x, vel.y, vel.z);
     }
 };
 

@@ -676,6 +676,7 @@ void ParticleRenderer::uploadParticles(const std::vector<glm::vec3>& hostPositio
         // cleanup previous allocations and abort
         cudaFree(particle_pos_buffer);
         cudaFree(particle_velocity_buffer);
+		cudaFree(particle_mixture_buffer);
         particle_pos_buffer = nullptr;
         particle_velocity_buffer = nullptr;
         particle_mixture_buffer = nullptr;
@@ -785,21 +786,21 @@ void ParticleRenderer::particleVolumeRenderer(float3 bboxMin, float3 bboxMax)
     const float* invPVptr = glm::value_ptr(invPV);
 
     // Ask CUDA to fill the mapped linear buffer (uchar4 per pixel) with volume rendering
-    materialDebugRenderer(devPtr, texW_, texH_, invPVptr,
-        numParts,
-        bboxMin, bboxMax,
-		m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_, 
-		m_dSortedMixture_);
+  //  materialDebugRenderer(devPtr, texW_, texH_, invPVptr,
+  //      numParts,
+  //      bboxMin, bboxMax,
+		//m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_, 
+		//m_dSortedMixture_);
 
     //waterRenderer(devPtr, texW_, texH_, invPVptr,
-    //    particlesPtr, numParts,
+    //    numParts,
     //    bboxMin, bboxMax,
     //    m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
 
-  //  debugRenderer(devPtr, texW_, texH_, invPVptr,
-  //      particlesPtr, numParts,
-  //      bboxMin, bboxMax,
-		//m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
+    debugRenderer(devPtr, texW_, texH_, invPVptr,
+        numParts,
+        bboxMin, bboxMax,
+		m_dSortedPos_, m_dCellStart_, m_dCellEnd_, m_numGridCells_);
 
     // Unmap PBO so GL can use it
     cerr = cudaGraphicsUnmapResources(1, &cudaPboResource_, 0);
